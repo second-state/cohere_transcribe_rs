@@ -1,13 +1,18 @@
 name: Release
 
-# Triggered when a GitHub Release is published.
+# Manual dispatch only.
 # Builds CLI + API-server binaries for all five platforms, bundles each with
 # its native runtime library (libtorch on Linux, mlx.metallib on macOS), and
-# uploads the resulting zip files as release assets.
+# uploads the resulting zip files as assets of an existing GitHub Release.
+# The release matching the supplied tag must already exist before this runs.
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to upload assets to (e.g. v0.1.2)"
+        type: string
+        required: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -217,4 +222,4 @@ jobs:
       - name: Upload release asset
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "${{ matrix.asset-name }}.zip"
+        run: gh release upload "${{ github.event.inputs.tag }}" "${{ matrix.asset-name }}.zip"

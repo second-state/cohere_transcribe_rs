@@ -2,12 +2,8 @@ name: Integration Tests
 
 # Run end-to-end transcription tests with real model weights.
 #
-# Two triggering modes:
-#
-#   1. Manual dispatch (workflow_dispatch) — run on demand from the Actions tab.
-#      Use this before a release or after significant model/inference changes.
-#
-#   2. Schedule — weekly, to catch regressions from dependency updates.
+# Manual dispatch only — run on demand from the Actions tab.
+# Use this before a release or after significant model/inference changes.
 #
 # Model weights (~2.8 GB) are stored as a GitHub Actions cache entry populated
 # by the "seed-model-cache" job below.  On first run, set SEED_CACHE=true in
@@ -25,9 +21,6 @@ on:
         type: choice
         options: [linux-x86_64, linux-aarch64, macos-mlx, all]
         default: linux-x86_64
-
-  schedule:
-    - cron: "0 3 * * 1"  # Every Monday at 03:00 UTC
 
 env:
   CARGO_TERM_COLOR: always
