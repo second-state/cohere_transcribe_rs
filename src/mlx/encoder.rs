@@ -340,24 +340,33 @@ impl RelPosAttn {
         })
     }
 
-    /// Relative shift: x (B, H, T, 2T-1) → (B, H, T, T)
+    /// Relative shift: x (B, H, T, 2T-1) → (B, H, T, T).
+    /// Faithful port of NeMo's rel_shift: left-pad, reshape to (2T, T), drop the
+    /// first row, RE-VIEW as (T, 2T-1) (stride 2T-1, not T), then keep the first
+    /// T columns.
     fn rel_shift(&self, x: &Array, t: i32) -> Array {
         let b = x.dim(0);
         let h = x.dim(1);
+        let pos_len = x.dim(3); // 2T-1
         // Pad one zero column on the left along axis=-1:
         //   (B, H, T, 2T-1) → (B, H, T, 2T)
         let x = pad_left_zero(x);
         // Reshape: (B, H, T, 2T) → (B, H, 2T, T)
         let x = ops::reshape(&x, &[b, h, -1, t]);
-        // Take rows [1, T+1) along axis 2: (B, H, T, T)
-        // Equivalent to tch narrow(2, 1, t).
-        let n = x.ndim() as i32;
-        let full_stops: Vec<i32> = (0..n).map(|d| x.dim(d)).collect();
-        let mut starts = vec![0i32; n as usize];
-        let mut stops = full_stops;
+        // Drop the first row along axis 2: (B, H, 2T, T) → (B, H, 2T-1, T)
+        let two_t = x.dim(2);
+        let mut starts = vec![0i32; 4];
+        let mut stops: Vec<i32> = (0..4).map(|d| x.dim(d)).collect();
         starts[2] = 1;
-        stops[2] = t + 1;
-        mlx_slice(&x, &starts, &stops)
+        stops[2] = two_t;
+        let x = mlx_slice(&x, &starts, &stops);
+        // Re-view as (B, H, T, 2T-1)
+        let x = ops::reshape(&x, &[b, h, t, pos_len]);
+        // Keep the first T columns: (B, H, T, T)
+        let starts2 = vec![0i32; 4];
+        let mut stops2: Vec<i32> = (0..4).map(|d| x.dim(d)).collect();
+        stops2[3] = t;
+        mlx_slice(&x, &starts2, &stops2)
     }
 
     fn forward(&self, x: &Array, pos_emb: &Array) -> Array {
