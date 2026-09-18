@@ -310,14 +310,22 @@ impl RelPosAttn {
         })
     }
 
-    /// Relative shift: x (B, H, T, 2T-1) → (B, H, T, T)
+    /// Relative shift: x (B, H, T, 2T-1) → (B, H, T, T).
+    /// Faithful port of NeMo's rel_shift: left-pad, reshape to (2T, T), drop the
+    /// first row, RE-VIEW as (T, 2T-1) (stride 2T-1, not T), then keep the first
+    /// T columns.
     fn rel_shift(&self, x: &Tensor) -> Tensor {
-        let (b, h, t, _) = x.size4().unwrap();
-        // Pad one column on the left
+        let (b, h, t, pos_len) = x.size4().unwrap(); // pos_len = 2T-1
+        // Pad one zero column on the left: (B, H, T, 2T-1) → (B, H, T, 2T)
         let x = x.constant_pad_nd(&[1, 0]);
-        // View as (B, H, 2T, T) then slice
+        // Reshape: (B, H, T, 2T) → (B, H, 2T, T)
         let x = x.view([b, h, -1, t]);
-        x.narrow(2, 1, t)
+        // Drop the first row: (B, H, 2T, T) → (B, H, 2T-1, T)
+        let x = x.narrow(2, 1, 2 * t - 1);
+        // Re-view as (B, H, T, 2T-1)
+        let x = x.reshape([b, h, t, pos_len]);
+        // Keep the first T columns: (B, H, T, T)
+        x.narrow(3, 0, t)
     }
 
     fn forward(&self, x: &Tensor, pos_emb: &Tensor) -> Tensor {

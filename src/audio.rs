@@ -236,8 +236,25 @@ pub fn mel_filterbank(
 ) -> Vec<f32> {
     let n_freqs = n_fft / 2 + 1;
 
-    let hz_to_mel = |f: f64| -> f64 { 2595.0 * (1.0 + f / 700.0).log10() };
-    let mel_to_hz = |m: f64| -> f64 { 700.0 * (10.0f64.powf(m / 2595.0) - 1.0) };
+    // Slaney mel scale (librosa htk=False): linear below 1 kHz, log above.
+    let f_sp = 200.0 / 3.0;
+    let min_log_hz = 1000.0;
+    let min_log_mel = min_log_hz / f_sp;
+    let logstep = (6.4f64).ln() / 27.0;
+    let hz_to_mel = |f: f64| -> f64 {
+        if f < min_log_hz {
+            f / f_sp
+        } else {
+            min_log_mel + (f / min_log_hz).ln() / logstep
+        }
+    };
+    let mel_to_hz = |m: f64| -> f64 {
+        if m < min_log_mel {
+            f_sp * m
+        } else {
+            min_log_hz * (logstep * (m - min_log_mel)).exp()
+        }
+    };
 
     let mel_min = hz_to_mel(fmin);
     let mel_max = hz_to_mel(fmax);
@@ -326,10 +343,11 @@ pub fn compute_mel_features(audio: &[f32], cfg: &MelConfig) -> Vec<Vec<f32>> {
             *c = Complex::default();
         }
 
-        // Copy windowed samples (win_length centered in n_fft)
+        // Copy windowed samples (win_length centered in n_fft). torch.stft reads
+        // the frame from its center: sample index start+offset+i, not start+i.
         let offset = (cfg.n_fft - win_length) / 2;
         for i in 0..win_length {
-            let sig_pos = start + i;
+            let sig_pos = start + offset + i;
             if sig_pos < padded_n {
                 buf[offset + i].re = padded[sig_pos] * hann[i];
             }
