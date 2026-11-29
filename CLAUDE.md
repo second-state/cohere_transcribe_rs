@@ -82,11 +82,12 @@ chunks (5 s overlap) and the transcripts concatenated.
 | File | Purpose |
 |------|---------|
 | `src/lib.rs` | Library crate root. Re-exports all shared modules so both binaries (`transcribe` and `transcribe-server`) access the same code without duplication. |
-| `src/main.rs` | CLI entry point. Feature-gated dispatch: `run_backend` selects tch or MLX path at compile time. Handles audio chunking for long files. |
+| `src/main.rs` | CLI entry point. Parses args, loads a `model::Model`, transcribes each file. |
 | `src/bin/server.rs` | Axum API server. OpenAI-compatible `POST /v1/audio/transcriptions` + `GET /health`. Loads model at startup, serialises inference through `Arc<Mutex<ModelState>>`. |
-| `src/config.rs` | Deserialises `config.json` / `preprocessor_config.json` into typed structs. |
+| `src/model.rs` | Backend-neutral `Model`: detects v1 vs `cohere_asr_v2` from `config.json`, loads the matching encoder/decoder for the compiled backend, splits long audio at quiet points, runs mel → encode → decode. Used by both binaries. |
+| `src/config.rs` | Deserialises `config.json` into typed structs (v1 `ModelConfig`; v2 `V2Config` + `ProcessorConfig` from `processor_config.json`). |
 | `src/audio.rs` | Pure-Rust audio pipeline: symphonia decode, rubato resample, STFT + mel filterbank, per-feature normalisation. |
-| `src/tokenizer.rs` | Loads `vocab.json`. Decodes token IDs to text (▁ boundaries, `<0xXX>` bytes, special token suppression). |
+| `src/tokenizer.rs` | Loads `vocab.json` (v1) or `tokenizer.json` (v2). Builds prompts; decodes token IDs to text (▁ boundaries, `<0xXX>` UTF-8 bytes, special token suppression). |
 
 ### tch-backend (Linux)
 
@@ -95,7 +96,9 @@ chunks (5 s overlap) and the transcripts concatenated.
 | `src/weights.rs` | Reads `model.safetensors`, converts BF16/F16/F32 → `tch::Tensor` (F32). |
 | `src/encoder.rs` | `ConformerEncoder`: ConvSubsampling (NCHW), RelPosAttn, ConformerConv (GLU + BN), FeedForward (SiLU). |
 | `src/decoder.rs` | `TransformerDecoder`: DecoderAttn, DecoderFFN (ReLU), KV cache, `precompute_cross_kv`. |
-| `src/inference.rs` | Greedy decode loop using `tch::Tensor`. |
+| `src/inference.rs` | Greedy decode loops (`transcribe`, `transcribe_v2`) using `tch::Tensor`. |
+| `src/encoder_v2.rs` | `ConformerEncoderV2` for `cohere_asr_v2`: RMSNorm, RoPE + QK-norm attention, gated FFN, unfold-based depthwise conv. |
+| `src/decoder_v2.rs` | `TransformerDecoderV2` for `cohere_asr_v2`: RoPE self-attn with grouped K/V heads, `encoder_bridge`, tied output head. |
 
 ### MLX backend (macOS Apple Silicon)
 
@@ -108,13 +111,16 @@ chunks (5 s overlap) and the transcripts concatenated.
 | `src/mlx/weights.rs` | Reads `model.safetensors`, converts BF16/F16/F32 → `Array` (F32). |
 | `src/mlx/encoder.rs` | MLX `ConformerEncoder`: weights transposed OIHW→OHWI for channels-last conv; BN eval via running stats. |
 | `src/mlx/decoder.rs` | MLX `TransformerDecoder`: KV cache with `ops::cat`, cross-attn K/V pre-computed once. |
-| `src/mlx/inference.rs` | Greedy decode loop using `Array`. |
+| `src/mlx/inference.rs` | Greedy decode loops (`transcribe`, `transcribe_v2`) using `Array`. |
+| `src/mlx/encoder_v2.rs` | MLX `ConformerEncoderV2` (mirrors `src/encoder_v2.rs`; BatchNorm folded to an affine at load). |
+| `src/mlx/decoder_v2.rs` | MLX `TransformerDecoderV2` (mirrors `src/decoder_v2.rs`). |
 | `src/mlx/mod.rs` | Module re-exports + mutual-exclusivity `compile_error!` for tch-backend + mlx. |
 
 ### Build / tooling
 
 | File | Purpose |
 |------|---------|
+| `examples/transcribe_file.rs` | Minimal library usage (`Model::load` + `Model::transcribe`); mirrored in the README. |
 | `tools/extract_vocab.py` | One-time: dumps 16,384-token vocab to `vocab.json`. Python not needed after. |
 | `Cargo.toml` | Features: `tch-backend` (default), `mlx`. `tch = { version = "0.20", optional = true }`. |
 | `.cargo/config.toml` | `LIBTORCH_BYPASS_VERSION_CHECK=1`. |
@@ -204,7 +210,8 @@ MLX_DIR=/opt/mlx cargo build --release --no-default-features --features mlx
 
 ## Testing
 
-There is no automated test suite yet. Manual verification:
+`cargo test --lib` runs a few pure-Rust unit tests (mel filterbank, tokenizer decoding,
+chunk splitting); it still links the selected backend. Everything else is manual:
 
 ```bash
 # Smoke test — binary starts and prints help:
@@ -486,3 +493,82 @@ The MLX weight loader skips `num_batches_tracked` tensors (I64 dtype, used only 
 PyTorch training). This results in 2104 loaded tensors vs 2152 for the tch backend
 (difference = 48 conformer layers × 1 `num_batches_tracked` tensor each). This is expected
 and correct — batch norm in eval mode uses `running_mean` and `running_var` only.
+
+### 20. `cohere_asr_v2` (coscribe) architecture
+
+The `coscribe-*` checkpoints (`"model_type": "cohere_asr_v2"`) share the mel front end and
+ConvSubsampling/ConformerConv layout with v1, but otherwise differ. No reference
+implementation was available when the port was written (it lives in an unreleased
+transformers branch), so the details below were inferred from the tensor names/shapes and
+checked against transcription quality in a PyTorch prototype. Interleaved RoPE, RoPE in
+cross-attention, and an unscaled dot product each visibly break the output. RoPE-before-norm
+and other epsilons for the Q/K norms are indistinguishable from the choices below on the
+test clips, so those two points are unverified guesses:
+
+| Component | v1 | v2 |
+|-----------|----|----|
+| Norms | LayerNorm, extra `norm_out` per layer | bias-free RMSNorm, pre-norm, one `final_norm` |
+| Subsampling activation | ReLU | SiLU |
+| Encoder positions | relative-position attention (`linear_pos`, `pos_bias_u/v`) | RoPE ("rotate half" layout, θ = 10000) |
+| Attention | plain scaled dot-product | RMSNorm on Q and K per head (norm first, then RoPE), scale 1/√head_dim |
+| Feed-forward | Linear → act → Linear | gated: `down(silu(gate(x)) * up(x))` |
+| Decoder positions | sinusoidal table + embedding LayerNorm | RoPE in self-attention only (cross-attention has none) |
+| Decoder self-attn | 8 heads | 8 query heads sharing 4 K/V heads (GQA) |
+| Encoder → decoder | `encoder_decoder_proj` (with bias) | `encoder_bridge` (no bias), applied after the encoder's `final_norm` |
+| Output head | separate `log_softmax.mlp.layer0` | tied to the token embedding |
+| Prompt | 9 fixed tokens | `prompt_template` in processor_config.json: `▁ <\|startofcontext\|> <\|startoftranscript\|> <\|pnc\|> <\|verbatim\|clean\|> <\|lang\|unklang\|>` |
+| Tokenizer files | `tokenizer.model` → `vocab.json` | `tokenizer.json` read directly |
+
+`rms_norm_eps` is 2.44e-10 (= 1e-6 / 64², see the `residual_stream_scale: 64` metadata in
+the safetensors header); it is read from the config rather than hard-coded.
+The `aux_ctc.*` tensors (word timestamps / word boundaries) are loaded but unused.
+
+### 21. Mel front end must match the reference exactly
+
+Three deviations from the reference feature extractor were fixed in `src/audio.rs`:
+the filterbank used the HTK mel scale (the model uses the **Slaney** scale — compare with
+`preprocessor.featurizer.fb` in the weights), the STFT window was shifted by
+`(n_fft - win_length) / 2` samples, and normalisation statistics included the trailing
+padding frame (the reference uses `n_samples / hop` frames and zeroes the rest).
+
+### 22. Long audio is split, not overlapped
+
+`overlap_chunk_second` is **not** an overlap: the reference cuts audio longer than
+`max_audio_clip_s` into consecutive chunks, placing each cut at the quietest 100 ms window
+within the last `overlap_chunk_second` of the chunk. Feeding genuinely overlapping chunks
+and concatenating the transcripts repeats the words in the overlap.
+
+### 23. libtorch grouped convolutions are slow without oneDNN
+
+On macOS arm64 the CPU libtorch build runs a depthwise `conv1d` one group at a time —
+about 30–45 ms per conformer layer regardless of input length, which dominated encoder
+time. `src/encoder_v2.rs` computes the depthwise conv as `unfold` + weighted sum instead
+(2–4× faster end to end). The v1 encoder still uses the grouped conv.
+
+### 24. A failed MLX build leaves broken shader preambles behind
+
+If the Metal compiler is missing (`xcode-select` pointing at CommandLineTools, or the
+Metal Toolchain component not downloaded), MLX's `make_compiled_preamble.sh` writes
+`jit/*.cpp` files containing the error text. A later successful build does not regenerate
+them, and inference then fails at runtime with `Unable to build metal library from source`
+(`unknown type name 'bfloat16_t'`). Delete `target/release/build/cohere-transcribe-rs-*`
+and rebuild.
+
+### 25. libtorch for Linux aarch64 without SVE — use the PyTorch wheel
+
+The second-state aarch64 libtorch needs SVE (Key Learning #3), so it cannot run in Docker
+on Apple Silicon. The official PyTorch CPU wheel for `manylinux_2_28_aarch64` has no such
+requirement and contains a complete libtorch: unzip it and point `LIBTORCH` at its
+`torch/` directory (no Python involved). Its `libtorch_cpu.so` depends on libraries in the
+sibling `torch.libs/` directory (OpenBLAS, libgfortran, libgomp); they are found at
+runtime through the libraries' own RPATH, but the linker needs
+`RUSTFLAGS="-C link-arg=-Wl,-rpath-link,<wheel>/torch.libs"` or it fails with
+`undefined reference to _gfortran_concat_string`.
+
+### 26. Set OMP_NUM_THREADS for libtorch on Linux
+
+libtorch on Linux starts one OpenMP thread per visible CPU. In a Docker Desktop VM on an
+M4 Pro (12 vCPUs = 8 performance + 4 efficiency cores) the default of 12 threads was about
+2× slower than `OMP_NUM_THREADS=8` (44.6 s clip, 0.5B model: 6.7 s vs 2.8 s). The macOS
+libtorch build did not need this. Even at the best thread count the container was 2.5–3×
+slower than libtorch on macOS; the cause was not isolated.

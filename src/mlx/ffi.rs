@@ -317,6 +317,14 @@ extern "C" {
         s: mlx_stream,
     ) -> c_int;
 
+    pub fn mlx_fast_rms_norm(
+        res: *mut mlx_array,
+        x: mlx_array,
+        weight: mlx_array,
+        eps: c_float,
+        s: mlx_stream,
+    ) -> c_int;
+
     pub fn mlx_fast_scaled_dot_product_attention(
         res: *mut mlx_array,
         queries: mlx_array,

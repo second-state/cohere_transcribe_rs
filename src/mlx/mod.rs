@@ -12,7 +12,9 @@ compile_error!(
 
 pub mod array;
 pub mod decoder;
+pub mod decoder_v2;
 pub mod encoder;
+pub mod encoder_v2;
 pub mod ffi;
 pub mod inference;
 pub mod ops;

@@ -50,6 +50,23 @@ impl MelConfig {
             log_zero_guard: 2.0f64.powi(-24),
         }
     }
+
+    /// Build from the `feature_extractor` block of processor_config.json
+    /// (cohere_asr_v2 models).
+    pub fn from_feature_extractor(fe: &crate::config::FeatureExtractorConfig) -> Self {
+        Self {
+            sample_rate: fe.sampling_rate,
+            n_mels: fe.feature_size,
+            n_fft: fe.n_fft,
+            win_length: fe.win_length,
+            hop_length: fe.hop_length,
+            fmin: 0.0,
+            fmax: fe.sampling_rate as f64 / 2.0,
+            preemph: fe.preemphasis,
+            dither: fe.dither,
+            log_zero_guard: 2.0f64.powi(-24),
+        }
+    }
 }
 
 /// Load audio from a file, resample to the target sample rate, and return mono f32 samples.
@@ -236,8 +253,26 @@ pub fn mel_filterbank(
 ) -> Vec<f32> {
     let n_freqs = n_fft / 2 + 1;
 
-    let hz_to_mel = |f: f64| -> f64 { 2595.0 * (1.0 + f / 700.0).log10() };
-    let mel_to_hz = |m: f64| -> f64 { 700.0 * (10.0f64.powf(m / 2595.0) - 1.0) };
+    // Slaney mel scale (librosa default, htk=False): linear below 1 kHz,
+    // logarithmic above. This is what the model's stored filterbank uses.
+    const F_SP: f64 = 200.0 / 3.0;
+    const MIN_LOG_HZ: f64 = 1000.0;
+    const MIN_LOG_MEL: f64 = MIN_LOG_HZ / F_SP;
+    let logstep = 6.4f64.ln() / 27.0;
+    let hz_to_mel = |f: f64| -> f64 {
+        if f >= MIN_LOG_HZ {
+            MIN_LOG_MEL + (f / MIN_LOG_HZ).ln() / logstep
+        } else {
+            f / F_SP
+        }
+    };
+    let mel_to_hz = |m: f64| -> f64 {
+        if m >= MIN_LOG_MEL {
+            MIN_LOG_HZ * (logstep * (m - MIN_LOG_MEL)).exp()
+        } else {
+            m * F_SP
+        }
+    };
 
     let mel_min = hz_to_mel(fmin);
     let mel_max = hz_to_mel(fmax);
@@ -329,7 +364,7 @@ pub fn compute_mel_features(audio: &[f32], cfg: &MelConfig) -> Vec<Vec<f32>> {
         // Copy windowed samples (win_length centered in n_fft)
         let offset = (cfg.n_fft - win_length) / 2;
         for i in 0..win_length {
-            let sig_pos = start + i;
+            let sig_pos = start + offset + i;
             if sig_pos < padded_n {
                 buf[offset + i].re = padded[sig_pos] * hann[i];
             }
@@ -371,14 +406,25 @@ pub fn compute_mel_features(audio: &[f32], cfg: &MelConfig) -> Vec<Vec<f32>> {
     }
 
     // 6. Per-feature normalization: (x - mean) / (std + 1e-5)
+    //    Statistics cover only the frames that lie fully inside the audio
+    //    (n / hop); the trailing frame is padding and is zeroed, as in the
+    //    reference feature extractor.
     let eps = 1e-5f32;
+    let valid = (n / cfg.hop_length).clamp(1, n_frames);
     for row in mel_features.iter_mut() {
-        let n_t = row.len() as f32;
-        let mean: f32 = row.iter().sum::<f32>() / n_t;
-        let var: f32 = row.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / (n_t - 1.0).max(1.0);
+        let n_t = valid as f32;
+        let mean: f32 = row[..valid].iter().sum::<f32>() / n_t;
+        let var: f32 = row[..valid]
+            .iter()
+            .map(|&v| (v - mean).powi(2))
+            .sum::<f32>()
+            / (n_t - 1.0).max(1.0);
         let std = var.sqrt() + eps;
-        for v in row.iter_mut() {
+        for v in row[..valid].iter_mut() {
             *v = (*v - mean) / std;
+        }
+        for v in row[valid..].iter_mut() {
+            *v = 0.0;
         }
     }
 
@@ -395,4 +441,46 @@ pub fn mel_to_tensor_data(mel: &[Vec<f32>]) -> (Vec<f32>, Vec<i64>) {
     }
     // Shape: (1, n_mels, n_frames) for batch_size=1
     (flat, vec![1, n_mels as i64, n_frames as i64])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spot-check against `preprocessor.featurizer.fb` stored in the model
+    /// weights (Slaney mel scale, Slaney norm). The stored values are BF16,
+    /// hence the loose tolerance.
+    #[test]
+    fn mel_filterbank_matches_model_filterbank() {
+        let n_freqs = 257;
+        let fb = mel_filterbank(16000, 512, 128, 0.0, 8000.0);
+        let expected = [
+            (0usize, 1usize, 0.0283203125f32),
+            (10, 8, 0.029541015625),
+            (40, 31, 0.0244140625),
+            (64, 55, 0.018798828125),
+            (100, 130, 0.0091552734375),
+            (127, 250, 0.005218505859375),
+        ];
+        for (m, k, want) in expected {
+            let got = fb[m * n_freqs + k];
+            assert!(
+                (got - want).abs() < 2e-4,
+                "fb[{m}][{k}] = {got}, expected {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn mel_features_zero_the_trailing_padding_frame() {
+        let cfg = MelConfig::default();
+        let audio: Vec<f32> = (0..16000).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
+        let mel = compute_mel_features(&audio, &cfg);
+        assert_eq!(mel.len(), 128);
+        assert_eq!(mel[0].len(), 101);
+        assert!(mel.iter().all(|row| row[100] == 0.0));
+        // Normalised over the 100 valid frames
+        let mean: f32 = mel[5][..100].iter().sum::<f32>() / 100.0;
+        assert!(mean.abs() < 1e-3);
+    }
 }

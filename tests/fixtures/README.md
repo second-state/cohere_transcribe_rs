@@ -4,10 +4,10 @@ Audio files borrowed from [second-state/qwen3_asr_rs](https://github.com/second-
 
 | File | Duration | Reference transcript |
 |------|----------|---------------------|
-| `sample1.wav` | ~11 s | Thank you for your contribution to the most recent issue of Computer! We sincerely appreciate your work, and we hope you enjoy the entire issue. |
-| `sample2.wav` | ~6 s | The quick brown fox jumps over the lazy dog. |
+| `sample1.wav` | ~8 s | Thank you for your contribution to the most recent issue of Computer! We sincerely appreciate your work, and we hope you enjoy the entire issue. |
+| `sample2.wav` | ~4 s | The quick brown fox jumps over the lazy dog. |
 
-Both files are 16 kHz mono WAV — the native format for the Cohere Transcribe model.
+Both files are 24 kHz mono WAV; the loader resamples them to the model's 16 kHz.
 
 ## Usage
 

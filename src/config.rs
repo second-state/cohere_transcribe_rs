@@ -72,3 +72,110 @@ impl ModelConfig {
         serde_json::from_str(&content).context("Failed to parse config.json")
     }
 }
+
+// ---------------------------------------------------------------------------
+// cohere_asr_v2 (coscribe) — HF-style config.json + processor_config.json
+// ---------------------------------------------------------------------------
+
+/// True when `config.json` describes a `cohere_asr_v2` model (RoPE + RMSNorm
+/// conformer encoder, GQA decoder) rather than the original
+/// cohere-transcribe-03-2026 layout.
+pub fn is_v2(model_dir: impl AsRef<Path>) -> Result<bool> {
+    let path = model_dir.as_ref().join("config.json");
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Cannot read config.json at {:?}", path))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&content).context("Failed to parse config.json")?;
+    Ok(v.get("model_type").and_then(|m| m.as_str()) == Some("cohere_asr_v2"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct V2Config {
+    pub encoder_config: V2EncoderConfig,
+    pub decoder_config: V2DecoderConfig,
+    pub eos_token_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RopeParameters {
+    pub rope_theta: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct V2EncoderConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub rms_norm_eps: f64,
+    pub rope_parameters: RopeParameters,
+    pub subsampling_conv_channels: usize,
+    pub feed_forward_residual_scale: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct V2DecoderConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f64,
+    pub rope_parameters: RopeParameters,
+}
+
+impl V2Config {
+    pub fn load(model_dir: impl AsRef<Path>) -> Result<Self> {
+        let path = model_dir.as_ref().join("config.json");
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("Cannot read config.json at {:?}", path))?;
+        serde_json::from_str(&content).context("Failed to parse cohere_asr_v2 config.json")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProcessorConfig {
+    pub feature_extractor: FeatureExtractorConfig,
+    pub prompt_template: Vec<String>,
+    pub prompt_slots: PromptSlots,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FeatureExtractorConfig {
+    pub feature_size: usize,
+    pub sampling_rate: usize,
+    pub n_fft: usize,
+    pub win_length: usize,
+    pub hop_length: usize,
+    pub preemphasis: f64,
+    pub dither: f64,
+    pub max_audio_clip_s: f64,
+    pub overlap_chunk_second: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PromptSlots {
+    pub language: LanguageSlot,
+    pub transcript_mode: TranscriptModeSlot,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LanguageSlot {
+    pub values: Vec<String>,
+    /// Token name substituted when the caller asks for language auto-detection.
+    pub auto: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TranscriptModeSlot {
+    pub values: Vec<String>,
+    pub default: String,
+}
+
+impl ProcessorConfig {
+    pub fn load(model_dir: impl AsRef<Path>) -> Result<Self> {
+        let path = model_dir.as_ref().join("processor_config.json");
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("Cannot read processor_config.json at {:?}", path))?;
+        serde_json::from_str(&content).context("Failed to parse processor_config.json")
+    }
+}

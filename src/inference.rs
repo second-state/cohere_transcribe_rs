@@ -3,7 +3,9 @@ use anyhow::Result;
 use tch::Tensor;
 
 use crate::decoder::TransformerDecoder;
+use crate::decoder_v2::TransformerDecoderV2;
 use crate::encoder::ConformerEncoder;
+use crate::encoder_v2::ConformerEncoderV2;
 use crate::tokenizer::Tokenizer;
 
 /// Run a full transcription: encode → greedy decode → detokenize.
@@ -70,6 +72,56 @@ pub fn transcribe(
     // 7. Decode tokens to text
     let text = tokenizer.decode(&generated);
     Ok(text)
+}
+
+/// Greedy decoding for cohere_asr_v2 models: encode → decode from a
+/// caller-built prompt → detokenize.
+pub fn transcribe_v2(
+    mel: &Tensor,
+    encoder: &ConformerEncoderV2,
+    decoder: &TransformerDecoderV2,
+    tokenizer: &Tokenizer,
+    prompt: &[i64],
+    eos_id: i64,
+    max_new_tokens: usize,
+) -> Result<String> {
+    tracing::debug!("Running encoder...");
+    let encoder_hs = encoder.forward(mel); // (1, T', enc_hidden)
+    tracing::debug!("Encoder output shape: {:?}", encoder_hs.size());
+
+    let cross_kv = decoder.precompute_cross_kv(&encoder_hs);
+    tracing::debug!("Prompt IDs: {:?}", prompt);
+
+    let mut self_kv_cache: Vec<(Option<Tensor>, Option<Tensor>)> =
+        (0..decoder.layers.len()).map(|_| (None, None)).collect();
+
+    // Prime the decoder with the prompt tokens
+    let mut last_logits: Vec<f32> = Vec::new();
+    for (i, &token_id) in prompt.iter().enumerate() {
+        let (logits, new_kv) = decoder.step(token_id, i as i64, &self_kv_cache, &cross_kv);
+        self_kv_cache = new_kv;
+        last_logits = logits;
+    }
+
+    let mut generated: Vec<i64> = Vec::new();
+    let mut next_token = argmax(&last_logits);
+    let mut position = prompt.len() as i64;
+
+    while generated.len() < max_new_tokens {
+        if next_token == eos_id {
+            break;
+        }
+        generated.push(next_token);
+
+        let (logits, new_kv) = decoder.step(next_token, position, &self_kv_cache, &cross_kv);
+        self_kv_cache = new_kv;
+        position += 1;
+        next_token = argmax(&logits);
+    }
+
+    tracing::debug!("Generated token IDs: {:?}", generated);
+
+    Ok(tokenizer.decode(&generated))
 }
 
 fn argmax(logits: &[f32]) -> i64 {

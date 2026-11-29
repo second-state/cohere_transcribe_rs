@@ -32,6 +32,11 @@ pub fn linear(x: &Array, w: &Array, b: &Array) -> Array {
     add(&y, b)
 }
 
+/// Bias-free linear layer: x @ w.T.
+pub fn linear_no_bias(x: &Array, w: &Array) -> Array {
+    matmul(x, &transpose(w, &[1, 0]))
+}
+
 // ---------------------------------------------------------------------------
 // Shape manipulation
 // ---------------------------------------------------------------------------
@@ -272,6 +277,13 @@ pub fn layer_norm(x: &Array, weight: &Array, bias: &Array, eps: f32) -> Array {
             default_stream(),
         )
     };
+    res
+}
+
+/// Fused RMS norm over the last dimension: x / sqrt(mean(x²) + eps) * weight.
+pub fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Array {
+    let mut res = Array::empty();
+    unsafe { ffi::mlx_fast_rms_norm(&mut res.ptr, x.ptr, weight.ptr, eps, default_stream()) };
     res
 }
 
