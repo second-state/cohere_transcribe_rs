@@ -10,8 +10,10 @@ compile_error!(
      `--no-default-features --features mlx`."
 );
 
+pub mod align;
 pub mod audio;
 pub mod config;
+pub mod dither;
 pub mod model;
 pub mod tokenizer;
 
@@ -25,6 +27,8 @@ pub mod encoder;
 pub mod encoder_v2;
 #[cfg(feature = "tch-backend")]
 pub mod inference;
+#[cfg(feature = "tch-backend")]
+pub mod timestamps_v2;
 #[cfg(feature = "tch-backend")]
 pub mod weights;
 

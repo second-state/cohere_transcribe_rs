@@ -87,18 +87,21 @@ chunks (5 s overlap) and the transcripts concatenated.
 | `src/model.rs` | Backend-neutral `Model`: detects v1 vs `cohere_asr_v2` from `config.json`, loads the matching encoder/decoder for the compiled backend, splits long audio at quiet points, runs mel → encode → decode. Used by both binaries. |
 | `src/config.rs` | Deserialises `config.json` into typed structs (v1 `ModelConfig`; v2 `V2Config` + `ProcessorConfig` from `processor_config.json`). |
 | `src/audio.rs` | Pure-Rust audio pipeline: symphonia decode, rubato resample, STFT + mel filterbank, per-feature normalisation. |
+| `src/dither.rs` | Deterministic dither bit-compatible with the reference (`torch.randn` from a generator seeded with the sample count: MT19937 + PyTorch's batched Box-Muller). |
+| `src/align.rs` | Word timestamps for v2 models, pure Rust: CTC vocabulary built from `tokenizer.json`, text normalisation, forced alignment (as torchaudio), word-boundary dynamic program. Uses the `tokenizers` crate to BPE-encode the transcript. |
 | `src/tokenizer.rs` | Loads `vocab.json` (v1) or `tokenizer.json` (v2). Builds prompts; decodes token IDs to text (▁ boundaries, `<0xXX>` UTF-8 bytes, special token suppression). |
 
 ### tch-backend (Linux)
 
 | File | Purpose |
 |------|---------|
-| `src/weights.rs` | Reads `model.safetensors`, converts BF16/F16/F32 → `tch::Tensor` (F32). |
+| `src/weights.rs` | Memory-maps `model.safetensors`, converts BF16/F16/F32 → `tch::Tensor` (F32) on parallel threads. `build_parallel` builds model layers on threads. |
 | `src/encoder.rs` | `ConformerEncoder`: ConvSubsampling (NCHW), RelPosAttn, ConformerConv (GLU + BN), FeedForward (SiLU). |
 | `src/decoder.rs` | `TransformerDecoder`: DecoderAttn, DecoderFFN (ReLU), KV cache, `precompute_cross_kv`. |
-| `src/inference.rs` | Greedy decode loops (`transcribe`, `transcribe_v2`) using `tch::Tensor`. |
-| `src/encoder_v2.rs` | `ConformerEncoderV2` for `cohere_asr_v2`: RMSNorm, RoPE + QK-norm attention, gated FFN, unfold-based depthwise conv. |
-| `src/decoder_v2.rs` | `TransformerDecoderV2` for `cohere_asr_v2`: RoPE self-attn with grouped K/V heads, `encoder_bridge`, tied output head. |
+| `src/inference.rs` | Greedy decode loops using `tch::Tensor`: `transcribe` (v1), `encode_v2` + batched `decode_v2` (v2). |
+| `src/encoder_v2.rs` | `ConformerEncoderV2` for `cohere_asr_v2`: RMSNorm, RoPE + QK-norm attention, gated FFN (stacked gate/up and q/k/v projections), depthwise convs without grouped conv ops, BatchNorm folded into the conv. |
+| `src/timestamps_v2.rs` | Word timestamp (CTC) head and word boundary head of v2 models: logits only, `src/align.rs` does the rest. |
+| `src/decoder_v2.rs` | `TransformerDecoderV2` for `cohere_asr_v2`: RoPE self-attn with grouped K/V heads, `encoder_bridge`, tied output head. `DecodeState` holds a batch of utterances and shrinks as they finish; projection weights stored transposed. |
 
 ### MLX backend (macOS Apple Silicon)
 
@@ -108,12 +111,13 @@ chunks (5 s overlap) and the transcripts concatenated.
 | `src/mlx/array.rs` | RAII `Array` wrapper (Drop → `mlx_array_free`). `from_data_f32`, `to_vec_f32`, `argmax_flat`, `shallow_clone`. |
 | `src/mlx/stream.rs` | Global `OnceLock<MlxContext>` — `init_mlx(use_gpu)` and `default_stream()`. |
 | `src/mlx/ops.rs` | Safe wrappers: `matmul`, `linear`, `conv2d`, `conv1d`, `layer_norm`, `scaled_dot_product_attention`, etc. |
-| `src/mlx/weights.rs` | Reads `model.safetensors`, converts BF16/F16/F32 → `Array` (F32). |
+| `src/mlx/weights.rs` | Memory-maps `model.safetensors`, hands tensors to MLX in their stored dtype and converts to F32 on the GPU (`astype`). |
 | `src/mlx/encoder.rs` | MLX `ConformerEncoder`: weights transposed OIHW→OHWI for channels-last conv; BN eval via running stats. |
 | `src/mlx/decoder.rs` | MLX `TransformerDecoder`: KV cache with `ops::cat`, cross-attn K/V pre-computed once. |
-| `src/mlx/inference.rs` | Greedy decode loops (`transcribe`, `transcribe_v2`) using `Array`. |
+| `src/mlx/inference.rs` | Greedy decode loops using `Array`: `transcribe` (v1), `encode_v2` + batched `decode_v2` (v2). |
 | `src/mlx/encoder_v2.rs` | MLX `ConformerEncoderV2` (mirrors `src/encoder_v2.rs`; BatchNorm folded to an affine at load). |
-| `src/mlx/decoder_v2.rs` | MLX `TransformerDecoderV2` (mirrors `src/decoder_v2.rs`). |
+| `src/mlx/decoder_v2.rs` | MLX `TransformerDecoderV2` (mirrors `src/decoder_v2.rs`); projection weights kept in float16. |
+| `src/mlx/timestamps_v2.rs` | MLX word timestamp and word boundary heads (mirrors `src/timestamps_v2.rs`, channels-last). |
 | `src/mlx/mod.rs` | Module re-exports + mutual-exclusivity `compile_error!` for tch-backend + mlx. |
 
 ### Build / tooling
@@ -210,8 +214,8 @@ MLX_DIR=/opt/mlx cargo build --release --no-default-features --features mlx
 
 ## Testing
 
-`cargo test --lib` runs a few pure-Rust unit tests (mel filterbank, tokenizer decoding,
-chunk splitting); it still links the selected backend. Everything else is manual:
+`cargo test --lib` runs a few pure-Rust unit tests (mel filterbank, dither, tokenizer
+decoding, chunk splitting, word alignment); it still links the selected backend. Everything else is manual:
 
 ```bash
 # Smoke test — binary starts and prints help:
@@ -497,13 +501,12 @@ and correct — batch norm in eval mode uses `running_mean` and `running_var` on
 ### 20. `cohere_asr_v2` (coscribe) architecture
 
 The `coscribe-*` checkpoints (`"model_type": "cohere_asr_v2"`) share the mel front end and
-ConvSubsampling/ConformerConv layout with v1, but otherwise differ. No reference
-implementation was available when the port was written (it lives in an unreleased
-transformers branch), so the details below were inferred from the tensor names/shapes and
-checked against transcription quality in a PyTorch prototype. Interleaved RoPE, RoPE in
-cross-attention, and an unscaled dot product each visibly break the output. RoPE-before-norm
-and other epsilons for the Q/K norms are indistinguishable from the choices below on the
-test clips, so those two points are unverified guesses:
+ConvSubsampling/ConformerConv layout with v1, but otherwise differ. The port was first
+written without a reference implementation, from the tensor names/shapes and a PyTorch
+prototype; it has since been checked against the reference (`modeling_cohere_asr_v2.py`
+of the transformers branch), which confirmed every point below, including the two that
+were guesses (Q/K norm before RoPE, and the Q/K norms using `rms_norm_eps`). See #30 for
+what the comparison did turn up:
 
 | Component | v1 | v2 |
 |-----------|----|----|
@@ -521,7 +524,7 @@ test clips, so those two points are unverified guesses:
 
 `rms_norm_eps` is 2.44e-10 (= 1e-6 / 64², see the `residual_stream_scale: 64` metadata in
 the safetensors header); it is read from the config rather than hard-coded.
-The `aux_ctc.*` tensors (word timestamps / word boundaries) are loaded but unused.
+The `aux_ctc.*` tensors are the word timestamp heads (#31).
 
 ### 21. Mel front end must match the reference exactly
 
@@ -572,3 +575,132 @@ M4 Pro (12 vCPUs = 8 performance + 4 efficiency cores) the default of 12 threads
 2× slower than `OMP_NUM_THREADS=8` (44.6 s clip, 0.5B model: 6.7 s vs 2.8 s). The macOS
 libtorch build did not need this. Even at the best thread count the container was 2.5–3×
 slower than libtorch on macOS; the cause was not isolated.
+
+### 27. v2 performance work — what helped and what did not
+
+Measured on an M4 Pro with the method described in #29. All changes keep every test
+transcript byte-identical.
+
+**Where the time goes.** A decode step multiplies one row vector per utterance by every
+decoder weight matrix, so it is bound by *memory bandwidth*, not arithmetic: the 0.5B
+decoder streams ~300 MB of F32 weights per token (~3.3 ms on a CPU core, ~2 ms on the GPU).
+The encoder is compute-bound on long chunks; on short clips it too is dominated by one
+pass over its weights plus per-op overhead.
+
+What helped:
+
+| Change | Effect |
+|--------|--------|
+| Decode all chunks of a recording as one batch (`decode_v2`, `DecodeState`), dropping rows as they emit EOS | 312 s clip: decode 2.4 s → 0.5 s (MLX 0.5B), 4.6 s → 1.7 s (libtorch 0.5B) |
+| MLX: decoder projections in float16 (activations stay F32, cast around each product) | decode −20–25 % |
+| libtorch: decoder weights stored transposed and applied as `x.matmul(w_t)` | needed for batching to pay off — see below |
+| libtorch: no grouped conv ops (depthwise conv1d via unfold, depthwise conv2d as nine strided taps), pointwise conv1d as `linear`, BatchNorm folded into the depthwise conv | encode −10–20 % |
+| libtorch: stack gate/up and q/k/v weights into single projections | encode −4–7 % |
+| MLX: conformer conv module as linear + shifted-sum depthwise | encode −7 % |
+| Mel features: chunks in parallel, frames/rows in parallel within a chunk | ~100 ms → ~15 ms wall on the 312 s clip |
+| Loading: mmap + parallel BF16→F32 (libtorch) / GPU `astype` (MLX), layers built on threads | load 0.4 s → 0.13–0.18 s (0.5B), 1.8 s → 0.6 s (2B) |
+
+Accelerate's `sgemm` is slow when the left operand has only a few rows: `F.linear` on a
+(2..16, 1024) input against a (3072, 1024) weight is ~10× slower than on one row, and
+~3× slower than `x.matmul(w_t)` with a pre-transposed contiguous weight. For the output
+head with ≤ 3 rows, one `mv` per row is faster still (`LOGITS_MV_MAX_BATCH`).
+
+What did not help (do not retry without new information):
+
+- MLX encoder in float16 — no faster, GPU matmul is compute-bound in F32 already.
+- libtorch encoder linears as `(W · xᵀ)ᵀ` — faster in isolation, slower end to end because
+  the result is a transposed view.
+- libtorch per-row products instead of small-batch `matmul` in the decoder — no gain.
+- MLX `linear` with stacked gate/up and q/k/v weights — ~1 % for a slower load; reverted.
+- libtorch F.linear instead of `x.matmul(w.tr())` (first round) — no change.
+
+### 28. MLX buffer cache grows with every chunk
+
+MLX keeps freed buffers in a cache and reuses one only for a request of similar size.
+Audio chunks differ in length, so each chunk's encoder intermediates (~0.8 GB for a 35 s
+chunk) miss the cache and are added to it: the footprint for a 312 s file reached 10.8 GB
+with the 0.5B model (22 GB with 2B) even though active memory stayed at 1.6 GB.
+`mlx::stream::trim_cache` clears the cache after an encode once it exceeds 1 GiB
+(3.8 GB / 11.9 GB footprint). It costs ~5 % on long audio (buffers are re-allocated);
+short requests stay under the limit and keep their cache. `/usr/bin/time -l` reports this
+as "peak memory footprint" — "maximum resident set size" does not include GPU buffers and
+badly understates MLX memory use.
+
+### 29. Benchmarking method
+
+Run the CLI with `-vv` and the same file several times in one process; `timing:` debug
+lines give mel / encode / decode per chunk and `Transcribed in` the total. Take the
+median of the later runs. Compare stdout against transcripts recorded from the previous
+commit for every clip and option (languages, `auto`, `clean`) on both backends and both
+models before accepting a change — several plausible optimisations change float
+summation order, and the check is what shows they do not change the text. For CPU
+hot spots, `sample <pid>` on a looping run and aggregate by `atg_*` symbol.
+
+### 30. Cross-check against the reference implementation
+
+With the reference transformers branch installed in a scratch venv
+(`pip install -e <checkout> torchaudio`, model loaded from the local directory in
+float32), the Rust output was compared clip by clip. Two real differences were found and
+fixed; with both, all 16 test clips (4 languages, `auto`, `clean`, 5 s to 312 s) give the
+reference's transcript exactly, for both models on both backends.
+
+- **Dither.** The reference adds `1e-5 * torch.randn(n)` from a generator seeded with the
+  sample count. The old LCG noise had the same level but a different sequence, which moved
+  near-silent mel bins by up to 0.07 (normalised units; mean 0.003). `src/dither.rs`
+  reproduces PyTorch's sampler; mel features now agree to ~1e-6.
+- **The padding frame.** The STFT yields `n/hop + 1` frames; the reference zeroes the last
+  one *and masks it everywhere in the encoder* (after each subsampling conv, in
+  self-attention, in the conv module, in cross-attention). Feeding the zero frame
+  unmasked lets it leak into the last real frames (and adds an encoder frame when
+  `n/hop` is a multiple of 8). For a single utterance, dropping the frame is exactly
+  equivalent to the mask — a zero frame and conv padding are the same thing — so
+  `model.rs` truncates the mel to `n/hop` frames for v2 models. v1 models are untouched
+  (untested here).
+
+Either difference alone was enough to flip a comma in two of the clips. Lesson: transcripts
+that "look right" do not validate a port; compare intermediate tensors (mel, a mid encoder
+layer, the encoder output) against the reference as soon as one is available.
+
+Also aligned with the reference: with `--language auto`, chunk transcripts are joined
+without spaces when the text is mostly Chinese characters or kana.
+
+### 31. Word timestamps (v2)
+
+`TranscribeOptions::word_timestamps` + `Model::transcribe_detailed`; CLI
+`--word-timestamps`; server `timestamp_granularities[]=word` with
+`response_format=verbose_json` (the OpenAI shape: `words: [{word, start, end}]`).
+
+Pipeline, following `CohereAsrV2Processor.align_word_timestamps`:
+
+1. **CTC head** — `aux_ctc.heads.<L>.net.1` is a 1×1 conv (a linear layer) on the output
+   of encoder block `word_timestamp_layer` (0-based, *before* the final norm). 14,965
+   classes: `<unk>`, then every tokenizer piece normalised (NFKC, case-folded, punctuation
+   and symbols dropped, `▁` prefix kept, byte pieces as is) and de-duplicated, in
+   tokenizer order, special tokens skipped; the blank is last. Its logits are huge
+   (hundreds) and one class (8834) wins the argmax at every frame — that is normal, and is
+   why argmax decoding of this head is meaningless. Forced alignment only compares the
+   transcript's labels against each other and the blank, and works.
+2. **Labels** — the transcript is re-tokenized, pieces are grouped into words at `▁`
+   (one piece per word for ja/zh), each word is normalised and tokenized again, and the
+   pieces looked up in the CTC vocabulary. This needs a real BPE *encoder* (with
+   SentencePiece's precompiled normaliser), hence the `tokenizers` crate
+   (`default-features = false, features = ["fancy-regex"]` keeps it pure Rust).
+3. **Forced alignment** — a port of `torchaudio.functional.forced_align` (same tie-breaks,
+   f32), on 80 ms frames. The backend hands over the full logits; log-softmax runs on the
+   CPU because float32 softmax underflows for every non-winning class.
+4. **Boundary head** — `enc_proj` of encoder block `word_boundary_layer`, each frame
+   repeated 8× plus a learned sub-frame embedding, plus a conv over the mel features;
+   four residual blocks `x + pw(gelu(conv_dilated(GroupNorm1(x))))`; a 2-class output
+   (word start, word end) per 10 ms frame. A dynamic program then places each start/end
+   within ±48 frames of the CTC anchor, maximising log-sigmoid scores minus 0.05 per frame
+   moved, words ≥ 6 frames, in order. Settings come from `processor_config.json`.
+
+Against the reference in float32: 2,546 words over the 16 clips × 2 models, word lists
+identical, times identical except one word start that differs by 10 ms (0.5B, a near-tie),
+on both backends. One deliberate difference: with `--language auto` the reference times
+Chinese/Japanese as a single "word" (a known limitation); here the script check used for
+joining chunks also selects token-by-token timing, which gives the same result as passing
+`zh`/`ja`.
+
+The aligner (tokenizer + CTC vocabulary) is built on the first timestamp request, not at
+load.

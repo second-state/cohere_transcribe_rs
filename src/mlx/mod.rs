@@ -19,4 +19,5 @@ pub mod ffi;
 pub mod inference;
 pub mod ops;
 pub mod stream;
+pub mod timestamps_v2;
 pub mod weights;

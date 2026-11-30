@@ -7,9 +7,10 @@ PyTorch is needed to build or run.
 
 Supports Arabic, German, Greek, English, Spanish, French, Italian, Japanese, Korean,
 Dutch, Polish, Portuguese, Vietnamese, and Chinese, with optional language
-auto-detection.
+auto-detection and optional [word timestamps](#word-timestamps).
 
-Two compute backends, selected at compile time. Both produce identical transcripts.
+Two compute backends, selected at compile time. Both produce the same transcripts as
+the reference Python implementation (see [Test](#4-test)).
 
 | Backend | Platform | Build flags | Runs on |
 |---------|----------|-------------|---------|
@@ -61,7 +62,7 @@ vocabulary-extraction step.
 
 | Model | Download | RAM needed at runtime |
 |-------|----------|-----------------------|
-| `coscribe-0.5B-v1.1-rc08` | 0.9 GB | ~3 GB |
+| `coscribe-0.5B-v1.1-rc08` | 0.9 GB | ~4 GB |
 | `coscribe-2B-v1.1-rc08` | 4.3 GB | ~13 GB |
 
 ---
@@ -199,6 +200,9 @@ Examples use `./target/release/transcribe`; for the macOS libtorch build substit
 # Several files — each transcript is preceded by [filename] on stderr
 ./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 a.wav b.flac c.mp3
 
+# Time every word (see "Word timestamps" below)
+./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 --word-timestamps recording.wav
+
 # Show load progress and per-file timing
 ./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 -v recording.wav
 ```
@@ -210,6 +214,7 @@ OPTIONS:
     -m, --model-dir         Path to the model directory
     -l, --language          Language code, or "auto" [default: en]
         --transcript-mode   "verbatim" (default) or "clean"
+        --word-timestamps   Also print the start and end time of every word
         --max-tokens        Max tokens to generate per audio chunk [default: 448]
     -v, --verbose           Info logging (-vv for debug)
     -h, --help              Print help
@@ -223,8 +228,33 @@ or `auto`.
 16 kHz mono. Files longer than 35 s are cut into consecutive chunks at the quietest
 point in the last 5 s of each chunk, and the chunk transcripts are joined.
 
-**Not implemented:** word-level timestamps (the model's auxiliary CTC and
-word-boundary heads are not used). Output is always punctuated.
+Output is always punctuated.
+
+### Word timestamps
+
+Off by default. With `--word-timestamps` the transcript line is followed by one line
+per word: start time, end time (seconds), word.
+
+```
+$ ./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 --word-timestamps mr_quilter.wav
+Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.
+   0.54    0.78  Mr.
+   0.79    1.26  Quilter
+   1.26    1.43  is
+   1.43    1.53  the
+   …
+```
+
+Times come from the model's own timestamp heads, as in the reference implementation:
+the transcript is force-aligned to the word timestamp (CTC) head on 80 ms frames, then
+the word boundary head refines each start and end to 10 ms. Details:
+
+- A word keeps its punctuation (`classes,`); a token that is only punctuation gets no
+  entry.
+- Chinese and Japanese are timed token by token (usually one or two characters), since
+  they are written without spaces. This also works with `--language auto`.
+- Long audio is timed chunk by chunk and the times are shifted to the whole file.
+- The transcript is the same with or without the flag.
 
 ### API server
 
@@ -252,10 +282,22 @@ curl -X POST http://localhost:8080/v1/audio/transcriptions \
 | `model` | yes | — | Any string; ignored |
 | `language` | no | server's `--language` | Language code or `auto` |
 | `response_format` | no | `json` | `json`, `text`, `verbose_json`, `srt`, `vtt` |
+| `timestamp_granularities[]` | no | — | `word` adds word timestamps; requires `response_format=verbose_json` (as in the OpenAI API). `segment` is accepted and changes nothing |
 | `temperature`, `prompt` | no | — | Ignored; decoding is always greedy |
 
 `srt` and `vtt` contain a single cue spanning the whole file. The server always uses
 the `verbatim` transcript mode.
+
+Word timestamps use the OpenAI request and response shape:
+
+```bash
+curl -X POST http://localhost:8080/v1/audio/transcriptions \
+  -F "file=@recording.wav" -F "model=coscribe" \
+  -F "response_format=verbose_json" -F "timestamp_granularities[]=word"
+# {"task":"transcribe","language":"en","duration":5.855,"text":"Mr. Quilter is …",
+#  "segments":[…],
+#  "words":[{"word":"Mr.","start":0.54,"end":0.78},{"word":"Quilter","start":0.79,"end":1.26},…]}
+```
 
 ```
 OPTIONS:
@@ -264,6 +306,7 @@ OPTIONS:
     -p, --port          Port [default: 8080]
     -l, --language      Default language when the client sends none [default: en]
         --max-tokens    Max tokens per audio chunk [default: 448]
+        --max-upload-mb Largest accepted upload, in MB [default: 256]
     -v, --verbose       Logging (-v info, -vv debug)
 ```
 
@@ -275,6 +318,15 @@ from openai import OpenAI
 client = OpenAI(base_url="http://localhost:8080/v1", api_key="not-used")
 with open("recording.wav", "rb") as f:
     print(client.audio.transcriptions.create(model="coscribe", file=f).text)
+
+# With word timestamps
+with open("recording.wav", "rb") as f:
+    result = client.audio.transcriptions.create(
+        model="coscribe", file=f,
+        response_format="verbose_json", timestamp_granularities=["word"],
+    )
+for w in result.words:
+    print(w.start, w.end, w.word)
 ```
 
 ### Use as a library
@@ -302,11 +354,25 @@ fn main() -> Result<()> {
             punctuation: true,     // ignored by coscribe models
             transcript_mode: None, // None = "verbatim"; Some("clean") drops fillers
             max_tokens: 448,       // per audio chunk
+            word_timestamps: false, // true + transcribe_detailed() times every word
         },
     )?;
 
     println!("{text}");
     Ok(())
+}
+```
+
+For word timestamps call `transcribe_detailed`, which returns the text plus a
+`Vec<Word>` (`text`, `start`, `end` in seconds):
+
+```rust
+let result = model.transcribe_detailed(
+    &samples,
+    &TranscribeOptions { word_timestamps: true, ..Default::default() },
+)?;
+for word in result.words.unwrap_or_default() {
+    println!("{:.2} {:.2} {}", word.start, word.end, word.text);
 }
 ```
 
@@ -342,15 +408,16 @@ dependents:
 
 With MLX nothing extra is needed: `mlx.metallib` is copied next to your binary.
 
-Other useful items: `Model::validate_language`, `Model::validate_transcript_mode`, and
-the `supported_languages` field. A `Model` is not safe to call from several threads at
+Other useful items: `Model::validate_language`, `Model::validate_transcript_mode`,
+`Model::supports_word_timestamps`, and the `supported_languages` field. A `Model` is not safe to call from several threads at
 once; the server wraps it in a mutex.
 
 ---
 
 ## 4. Test
 
-**Unit tests** (mel filterbank, tokenizer decoding, chunk splitting). They link the
+**Unit tests** (mel filterbank, dither, tokenizer decoding, chunk splitting, word
+alignment). They link the
 selected backend, so pass the same environment as for the build:
 
 ```bash
@@ -376,6 +443,20 @@ Thank you for your contribution to the most recent issue of Computer. We sincere
 The quick brown fox jumps over the lazy dog.
 ```
 
+**Against the reference implementation.** The Rust output was compared with the
+reference `transformers` implementation (float32) on 16 clips — English, Chinese,
+French, Japanese, `auto`, `clean`, 4 s to 312 s — for both models:
+
+| | Result |
+|---|---|
+| Transcripts | identical on all 16 clips, both models, MLX and libtorch (and Docker, 0.5B) |
+| Word timestamps | 2,546 words compared; same words, same times, except one word start that differs by 10 ms (0.5B) |
+| `--language auto` on Chinese | Rust times each token; the reference returns the whole text as one word (a known limitation there) |
+
+The reference's own fixture for the LibriSpeech "Mr. Quilter" clip
+(`Mr.` 0.54–0.78, `Quilter` 0.79–1.26, … `gospel.` 4.84–5.43 for 0.5B) is reproduced
+exactly.
+
 **Server:**
 
 ```bash
@@ -399,21 +480,90 @@ Measured on one machine — a MacBook Pro **M4 Pro** (8 performance + 4 efficien
   CPUs, 8 GB VM), CPU, libtorch from the PyTorch 2.7.1 wheel
 
 Times are warm, in-process transcription times (mel features + encoder + greedy
-decode) as printed by `-v`, taking the median of three runs in one process. Model
-weights are stored as BF16 and expanded to F32 at load. "× real time" is audio
-duration ÷ transcription time on the 312 s file.
+decode, plus alignment when word timestamps are on) as printed by `-v`, taking the
+median of the later runs in one process. Model weights are stored as BF16 and expanded
+to F32 at load. "× real time" is audio duration ÷ transcription time on the 312 s file.
 
-| Model | Configuration | 4.2 s clip | 7.9 s clip | 44.6 s clip | 312 s clip | × real time | Model load | Peak RSS |
-|-------|---------------|-----------|-----------|------------|-----------|-------------|------------|----------|
-| 0.5B | macOS MLX (GPU) | 0.07 s | 0.12 s | 0.55 s | 3.75 s | **83×** | 0.4 s | 2.8 GB |
-| 0.5B | macOS libtorch (CPU) | 0.18 s | 0.27 s | 1.11 s | 7.32 s | **43×** | 0.5 s | 3.2 GB |
-| 0.5B | Docker Ubuntu (virtual CPU) | 0.32 s | 0.54 s | 2.86 s | 20.9 s | **15×** | 1.1 s | 2.8 GB |
-| 2B | macOS MLX (GPU) | 0.25 s | 0.42 s | 1.44 s | 12.7 s | **25×** | 2.8 s | 12.3 GB |
-| 2B | macOS libtorch (CPU) | 0.46 s | 0.70 s | 2.67 s | 17.8 s | **18×** | 2.0 s | 12.7 GB |
+**Plain transcription**
+
+| Model | Configuration | 4.2 s clip | 8.0 s clip | 44.6 s clip | 312 s clip | × real time | Model load | Peak memory |
+|-------|---------------|-----------|-----------|------------|-----------|-------------|------------|-------------|
+| 0.5B | macOS MLX (GPU) | 0.05 s | 0.09 s | 0.42 s | 1.67 s | **187×** | 0.2 s | 3.9 GB |
+| 0.5B | macOS libtorch (CPU) | 0.15 s | 0.24 s | 1.05 s | 3.98 s | **79×** | 0.2 s | 3.0 GB |
+| 0.5B | Docker Ubuntu (virtual CPU) | 0.29 s | 0.51 s | 2.79 s | 13.0 s | **24×** | 0.3 s | 3.3 GB |
+| 2B | macOS MLX (GPU) | 0.13 s | 0.22 s | 1.04 s | 5.27 s | **59×** | 0.6 s | 12.0 GB |
+| 2B | macOS libtorch (CPU) | 0.40 s | 0.58 s | 2.52 s | 11.6 s | **27×** | 0.6 s | 13.2 GB |
 | 2B | Docker Ubuntu (virtual CPU) | not measured | | | | | | |
 
-The Docker row was run with `OMP_NUM_THREADS=8`, the fastest setting (see below). The
+**With word timestamps** (`--word-timestamps`) — 2–8 % slower
+
+| Model | Configuration | 4.2 s clip | 8.0 s clip | 44.6 s clip | 312 s clip | × real time | Peak memory |
+|-------|---------------|-----------|-----------|------------|-----------|-------------|-------------|
+| 0.5B | macOS MLX (GPU) | 0.05 s | 0.09 s | 0.45 s | 1.81 s | **173×** | 4.1 GB |
+| 0.5B | macOS libtorch (CPU) | 0.16 s | 0.24 s | 1.09 s | 4.18 s | **75×** | 3.1 GB |
+| 0.5B | Docker Ubuntu (virtual CPU) | 0.30 s | 0.56 s | 3.01 s | 13.8 s | **23×** | 3.5 GB |
+| 2B | macOS MLX (GPU) | 0.14 s | 0.23 s | 1.08 s | 5.43 s | **57×** | 12.2 GB |
+| 2B | macOS libtorch (CPU) | 0.40 s | 0.60 s | 2.56 s | 11.8 s | **27×** | 13.2 GB |
+
+The first timestamp request in a process also loads the tokenizer and builds the
+timestamp vocabulary (about 20 ms, once).
+
+The Docker rows were run with `OMP_NUM_THREADS=8`, the fastest setting (see below). The
 2B model was not measured in Docker: it needs ~13 GB and the Docker Desktop VM had 8 GB.
+Peak memory is the process's peak footprint (on macOS this includes GPU memory; in
+Docker it is peak RSS). On the CPU backends the peak is reached while loading.
+
+Long recordings run at a higher multiple of real time than short ones because their
+35 s chunks are decoded together as one batch.
+
+### Compared with the reference Python implementation
+
+Same machine, same clips, the reference `transformers` implementation
+(`CohereAsrV2ForConditionalGeneration`, PyTorch 2.10, float32, greedy decoding), timed
+warm from `apply_transcription_request` through `decode` (and `align_word_timestamps`
+for the timestamp rows).
+
+Each cell is Python time → Rust time, with the speed-up in bold.
+
+**Plain transcription**
+
+| Model | Hardware | Python → Rust | 4.2 s clip | 8.0 s clip | 44.6 s clip | 312 s clip |
+|-------|----------|---------------|-----------|-----------|------------|-----------|
+| 0.5B | GPU | PyTorch MPS → MLX | 0.09 → 0.05 s **1.7×** | 0.17 → 0.09 s **1.9×** | 0.87 → 0.42 s **2.1×** | 2.25 → 1.67 s **1.3×** |
+| 0.5B | CPU | PyTorch → libtorch | 0.75 → 0.15 s **4.9×** | 0.85 → 0.24 s **3.6×** | 3.7 → 1.05 s **3.5×** | 5.58 → 3.98 s **1.4×** |
+| 2B | GPU | PyTorch MPS → MLX | 0.20 → 0.13 s **1.5×** | 0.36 → 0.22 s **1.6×** | 1.94 → 1.04 s **1.9×** | 6.82 → 5.27 s **1.3×** |
+| 2B | CPU | PyTorch → libtorch | 2.30 → 0.40 s **5.8×** | 2.49 → 0.58 s **4.3×** | 9.9 → 2.52 s **3.9×** | 17.5 → 11.6 s **1.5×** |
+
+**With word timestamps** (the reference cannot produce them on MPS, so its CPU time is
+the only Python figure)
+
+| Model | Python → Rust | 4.2 s clip | 8.0 s clip | 44.6 s clip | 312 s clip |
+|-------|---------------|-----------|-----------|------------|-----------|
+| 0.5B | PyTorch CPU → libtorch CPU | 1.11 → 0.16 s **7.1×** | 1.21 → 0.24 s **5.0×** | 3.1 → 1.09 s **2.8×** | 5.79 → 4.18 s **1.4×** |
+| 0.5B | PyTorch CPU → MLX GPU | 1.11 → 0.05 s **21×** | 1.21 → 0.09 s **13×** | 3.1 → 0.45 s **6.8×** | 5.79 → 1.81 s **3.2×** |
+| 2B | PyTorch CPU → libtorch CPU | 3.93 → 0.40 s **9.8×** | 4.14 → 0.60 s **6.9×** | 8.0 → 2.56 s **3.1×** | 18.1 → 11.8 s **1.5×** |
+| 2B | PyTorch CPU → MLX GPU | 3.93 → 0.14 s **29×** | 4.14 → 0.23 s **18×** | 8.0 → 1.08 s **7.4×** | 18.1 → 5.43 s **3.3×** |
+
+**Startup and peak memory.** Startup is wall-clock time from launching the process to
+the model being ready to transcribe — for Python that includes starting the interpreter
+and importing `torch` and `transformers`. Model files were already in the OS file cache.
+
+| Model | Hardware | Python → Rust | Startup | Peak memory |
+|-------|----------|---------------|---------|-------------|
+| 0.5B | GPU | PyTorch MPS → MLX | 1.74 → 0.17 s **10×** | 6.0 → 3.9 GB (35 % less) |
+| 0.5B | CPU | PyTorch → libtorch | 1.52 → 0.25 s **6.1×** | 5.7 → 3.0 GB (47 % less) |
+| 2B | GPU | PyTorch MPS → MLX | 2.62 → 0.59 s **4.4×** | 13.0 → 12.0 GB (8 % less) |
+| 2B | CPU | PyTorch → libtorch | 1.91 → 0.74 s **2.6×** | 11.9 → 13.2 GB (11 % more) |
+
+- The outputs are the same: on 16 test clips both Rust backends produce the reference's
+  transcript exactly, and the same word times (see [Test](#4-test)).
+- The gap is largest on short clips and narrows on long recordings, where both
+  implementations spend most of their time in the same large matrix products.
+- The reference could not produce word timestamps on MPS: `generate(...,
+  return_word_timestamp_logits=True)` fails there with
+  `'EncoderDecoderCache' object has no attribute 'layers'`.
+- Python's 44.6 s CPU times varied between runs (3.1–3.8 s and 7.8–9.9 s), which is why
+  the timestamp rows are not slower than the plain ones for that clip.
 
 ### Fastest thread setting (Docker)
 
@@ -424,7 +574,8 @@ The Docker row was run with `OMP_NUM_THREADS=8`, the fastest setting (see below)
 |-------------------|---|---|---|---|-------|---|----|----|--------------|
 | Transcription time | 12.3 s | 7.0 s | 4.0 s | 3.2 s | **2.7–2.8 s** | 4.6 s | 4.8 s | 5.7 s | 5.8–7.4 s |
 
-Time falls steadily up to 8 threads and jumps as soon as a ninth is added. By default
+(Measured before the later optimisations; the 8-thread time for this clip is
+unchanged.) Time falls steadily up to 8 threads and jumps as soon as a ninth is added. By default
 libtorch starts one thread per virtual CPU and splits each operation evenly between
 them; the VM presents the four efficiency cores as ordinary CPUs, so beyond 8 threads
 every operation waits on a slower core. `OMP_WAIT_POLICY=passive` did not help
@@ -432,7 +583,7 @@ every operation waits on a slower core. `OMP_WAIT_POLICY=passive` did not help
 
 ### Notes
 
-- **Docker is 2.5–3× slower than libtorch on macOS** even at the best thread count.
+- **Docker is 2–3.5× slower than libtorch on macOS** even at the best thread count.
   The cause was not isolated; the Linux build uses OpenBLAS where the macOS build uses
   Apple's Accelerate, and it runs inside a VM.
 - The test clips are synthetic or read speech. Short clips are the two fixtures in

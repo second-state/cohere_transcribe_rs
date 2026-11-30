@@ -314,6 +314,9 @@ pub fn mel_filterbank(
     fb
 }
 
+/// Inputs with at least this many frames (~5 s) are processed on several threads.
+const PARALLEL_MIN_FRAMES: usize = 512;
+
 /// Compute mel log-filterbank features from raw 16kHz mono audio.
 /// Returns a (n_mels, T) matrix of features.
 pub fn compute_mel_features(audio: &[f32], cfg: &MelConfig) -> Vec<Vec<f32>> {
@@ -346,64 +349,85 @@ pub fn compute_mel_features(audio: &[f32], cfg: &MelConfig) -> Vec<Vec<f32>> {
     let n_frames = 1 + (padded_n.saturating_sub(cfg.n_fft)) / cfg.hop_length;
 
     let n_freqs = cfg.n_fft / 2 + 1;
-    let mut power_spectrum = vec![vec![0.0f32; n_frames]; n_freqs];
 
-    let mut planner = FftPlanner::new();
-    let fft = planner.plan_fft_forward(cfg.n_fft);
-    let mut buf: Vec<Complex<f32>> = vec![Complex::default(); cfg.n_fft];
+    // Frames (and, below, mel rows) are independent, so longer inputs are
+    // split across threads; each element is still computed by the same
+    // sequence of operations, so the result does not depend on the split.
+    let threads = if n_frames >= PARALLEL_MIN_FRAMES {
+        std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+    } else {
+        1
+    };
 
-    for frame_idx in 0..n_frames {
-        let start = frame_idx * cfg.hop_length;
-        let _end = start + cfg.n_fft;
+    // Power spectrum, frame-major: power[frame * n_freqs + k]
+    let mut power = vec![0.0f32; n_frames * n_freqs];
+    let fft = FftPlanner::new().plan_fft_forward(cfg.n_fft);
+    let offset = (cfg.n_fft - win_length) / 2;
+    let frames_per_thread = n_frames.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (part, out) in power.chunks_mut(frames_per_thread * n_freqs).enumerate() {
+            let (fft, padded, hann) = (&fft, &padded, &hann);
+            scope.spawn(move || {
+                let mut buf: Vec<Complex<f32>> = vec![Complex::default(); cfg.n_fft];
+                for (i, frame_power) in out.chunks_mut(n_freqs).enumerate() {
+                    let start = (part * frames_per_thread + i) * cfg.hop_length;
 
-        // Zero-fill frame buffer
-        for c in buf.iter_mut() {
-            *c = Complex::default();
+                    // Zero-fill frame buffer
+                    for c in buf.iter_mut() {
+                        *c = Complex::default();
+                    }
+
+                    // Copy windowed samples (win_length centered in n_fft)
+                    for i in 0..win_length {
+                        let sig_pos = start + offset + i;
+                        if sig_pos < padded_n {
+                            buf[offset + i].re = padded[sig_pos] * hann[i];
+                        }
+                    }
+
+                    fft.process(&mut buf);
+
+                    for (k, p) in frame_power.iter_mut().enumerate() {
+                        *p = buf[k].re * buf[k].re + buf[k].im * buf[k].im;
+                    }
+                }
+            });
         }
-
-        // Copy windowed samples (win_length centered in n_fft)
-        let offset = (cfg.n_fft - win_length) / 2;
-        for i in 0..win_length {
-            let sig_pos = start + offset + i;
-            if sig_pos < padded_n {
-                buf[offset + i].re = padded[sig_pos] * hann[i];
-            }
-        }
-
-        fft.process(&mut buf);
-
-        for k in 0..n_freqs {
-            let re = buf[k].re;
-            let im = buf[k].im;
-            power_spectrum[k][frame_idx] = re * re + im * im;
-        }
-    }
+    });
 
     // 4. Mel filterbank: (n_mels, n_freqs) x power_spectrum
     let mel_fb = mel_filterbank(cfg.sample_rate, cfg.n_fft, cfg.n_mels, cfg.fmin, cfg.fmax);
 
     let log_guard = cfg.log_zero_guard as f32;
-    let mut mel_features: Vec<Vec<f32>> = Vec::with_capacity(cfg.n_mels);
+    let mut mel_features: Vec<Vec<f32>> = vec![vec![0.0f32; n_frames]; cfg.n_mels];
 
-    for m in 0..cfg.n_mels {
-        let mut mel_row = vec![0.0f32; n_frames];
-        for k in 0..n_freqs {
-            let fb_val = mel_fb[m * n_freqs + k];
-            if fb_val == 0.0 {
-                continue;
-            }
-            for t in 0..n_frames {
-                mel_row[t] += fb_val * power_spectrum[k][t];
-            }
+    let rows_per_thread = cfg.n_mels.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (part, rows) in mel_features.chunks_mut(rows_per_thread).enumerate() {
+            let (power, mel_fb) = (&power, &mel_fb);
+            scope.spawn(move || {
+                for (i, mel_row) in rows.iter_mut().enumerate() {
+                    let fb = &mel_fb[(part * rows_per_thread + i) * n_freqs..][..n_freqs];
+                    // Each triangular filter is non-zero on one run of bins
+                    let lo = fb.iter().position(|&v| v != 0.0).unwrap_or(n_freqs);
+                    let hi = fb.iter().rposition(|&v| v != 0.0).map_or(lo, |k| k + 1);
+                    for (t, out) in mel_row.iter_mut().enumerate() {
+                        let frame_power = &power[t * n_freqs..][..n_freqs];
+                        let mut acc = 0.0f32;
+                        for k in lo..hi {
+                            if fb[k] != 0.0 {
+                                acc += fb[k] * frame_power[k];
+                            }
+                        }
+                        // 5. Log
+                        *out = (acc + log_guard).ln();
+                    }
+                }
+            });
         }
-
-        // 5. Log
-        for v in mel_row.iter_mut() {
-            *v = (*v + log_guard).ln();
-        }
-
-        mel_features.push(mel_row);
-    }
+    });
 
     // 6. Per-feature normalization: (x - mean) / (std + 1e-5)
     //    Statistics cover only the frames that lie fully inside the audio

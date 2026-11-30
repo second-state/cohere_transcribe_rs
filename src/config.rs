@@ -94,6 +94,22 @@ pub struct V2Config {
     pub encoder_config: V2EncoderConfig,
     pub decoder_config: V2DecoderConfig,
     pub eos_token_id: i64,
+    /// Encoder block whose output the word timestamp (CTC) head reads.
+    #[serde(default)]
+    pub word_timestamp_layer: Option<usize>,
+    /// Encoder block whose output the word boundary head reads.
+    #[serde(default)]
+    pub word_boundary_layer: Option<usize>,
+    #[serde(default = "default_word_boundary_dilations")]
+    pub word_boundary_dilations: Vec<usize>,
+}
+
+fn default_word_boundary_dilations() -> Vec<usize> {
+    vec![1, 2, 4, 8]
+}
+
+fn default_subsampling_factor() -> usize {
+    8
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +153,31 @@ pub struct ProcessorConfig {
     pub feature_extractor: FeatureExtractorConfig,
     pub prompt_template: Vec<String>,
     pub prompt_slots: PromptSlots,
+    /// Spectrogram frames per encoder frame.
+    #[serde(default = "default_subsampling_factor")]
+    pub subsampling_factor: usize,
+    /// How far (spectrogram frames) the word boundary head may move a word's
+    /// start or end from where the word timestamp head puts it.
+    #[serde(default = "default_word_boundary_window_frames")]
+    pub word_boundary_window_frames: usize,
+    /// Score subtracted per spectrogram frame a boundary is moved.
+    #[serde(default = "default_word_boundary_penalty")]
+    pub word_boundary_penalty: f64,
+    /// Shortest word, in spectrogram frames.
+    #[serde(default = "default_word_boundary_min_duration_frames")]
+    pub word_boundary_min_duration_frames: usize,
+}
+
+fn default_word_boundary_window_frames() -> usize {
+    48
+}
+
+fn default_word_boundary_penalty() -> f64 {
+    0.05
+}
+
+fn default_word_boundary_min_duration_frames() -> usize {
+    6
 }
 
 #[derive(Debug, Deserialize)]

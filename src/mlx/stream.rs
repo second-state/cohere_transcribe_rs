@@ -57,3 +57,18 @@ pub fn synchronize() {
         unsafe { ffi::mlx_synchronize(ctx.stream) };
     }
 }
+
+/// Release the buffers MLX is holding for reuse once they exceed `limit`
+/// bytes.
+///
+/// MLX keeps freed buffers in a cache and only reuses one for a request of
+/// similar size. Audio chunks differ in length, so every chunk's intermediate
+/// buffers miss the cache and are added to it — without trimming, the cache
+/// grows by several hundred MB per chunk.
+pub fn trim_cache(limit: usize) {
+    let mut cached = 0usize;
+    unsafe { ffi::mlx_get_cache_memory(&mut cached) };
+    if cached > limit {
+        unsafe { ffi::mlx_clear_cache() };
+    }
+}

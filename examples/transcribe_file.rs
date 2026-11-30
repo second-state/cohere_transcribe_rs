@@ -22,10 +22,11 @@ fn main() -> Result<()> {
     let text = model.transcribe(
         &samples,
         &TranscribeOptions {
-            language: "en",        // or "auto"
-            punctuation: true,     // ignored by coscribe models
-            transcript_mode: None, // None = "verbatim"; Some("clean") drops fillers
-            max_tokens: 448,       // per audio chunk
+            language: "en",         // or "auto"
+            punctuation: true,      // ignored by coscribe models
+            transcript_mode: None,  // None = "verbatim"; Some("clean") drops fillers
+            max_tokens: 448,        // per audio chunk
+            word_timestamps: false, // true + transcribe_detailed() times every word
         },
     )?;
 

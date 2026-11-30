@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Multipart, State},
+    extract::{DefaultBodyLimit, Multipart, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -64,6 +64,10 @@ struct Args {
     #[arg(long, default_value = "448")]
     max_tokens: usize,
 
+    /// Largest accepted upload, in MB
+    #[arg(long, default_value = "256")]
+    max_upload_mb: usize,
+
     /// Log verbosity (-v for info, -vv for debug)
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -99,6 +103,16 @@ struct VerboseTranscriptionResponse {
     duration: f64,
     text: String,
     segments: Vec<Segment>,
+    /// Present when the request asked for `timestamp_granularities[]=word`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<Vec<WordTimestamp>>,
+}
+
+#[derive(Serialize)]
+struct WordTimestamp {
+    word: String,
+    start: f64,
+    end: f64,
 }
 
 #[derive(Serialize)]
@@ -120,22 +134,33 @@ struct HealthResponse {
     status: &'static str,
 }
 
-/// Wraps anyhow errors as HTTP 500 responses.
-struct AppError(anyhow::Error);
+/// An error response: HTTP 500 for failures, 400 for invalid requests.
+struct AppError {
+    status: StatusCode,
+    error: anyhow::Error,
+}
+
+impl AppError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: anyhow::anyhow!(message.into()),
+        }
+    }
+}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Error: {:#}", self.0),
-        )
-            .into_response()
+        (self.status, format!("Error: {:#}", self.error)).into_response()
     }
 }
 
 impl<E: Into<anyhow::Error>> From<E> for AppError {
     fn from(e: E) -> Self {
-        Self(e.into())
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: e.into(),
+        }
     }
 }
 
@@ -154,6 +179,9 @@ async fn health() -> Json<HealthResponse> {
 ///   model           — model name (required by spec; any string accepted)
 ///   language        — ISO-639-1 code, e.g. "en" (optional)
 ///   response_format — "json" | "text" | "verbose_json" | "srt" | "vtt" (optional, default "json")
+///   timestamp_granularities[] — "word" adds a `words` array with the start
+///                     and end of every word; needs response_format
+///                     "verbose_json" (optional; "segment" is accepted)
 ///   temperature     — float (optional, ignored — always greedy)
 ///   prompt          — string (optional, ignored)
 async fn transcribe_audio(
@@ -164,6 +192,7 @@ async fn transcribe_audio(
     let mut filename: Option<String> = None;
     let mut language: Option<String> = None;
     let mut response_format = "json".to_string();
+    let mut word_timestamps = false;
     let punctuation = true;
 
     // Parse multipart fields
@@ -179,6 +208,22 @@ async fn transcribe_audio(
             Some("response_format") => {
                 response_format = field.text().await?;
             }
+            // OpenAI clients repeat the field once per granularity.
+            Some("timestamp_granularities[]") | Some("timestamp_granularities") => {
+                let value = field.text().await?;
+                for granularity in value.split(',').map(str::trim) {
+                    match granularity {
+                        "word" => word_timestamps = true,
+                        "segment" | "" => {}
+                        other => {
+                            return Err(AppError::bad_request(format!(
+                                "Unsupported timestamp granularity '{other}'. \
+                                 Supported: 'word', 'segment'."
+                            )))
+                        }
+                    }
+                }
+            }
             Some("temperature") | Some("prompt") | Some("model") => {
                 // Consume and ignore
                 let _ = field.bytes().await?;
@@ -189,11 +234,13 @@ async fn transcribe_audio(
         }
     }
 
-    let audio_data = audio_bytes.ok_or_else(|| {
-        AppError(anyhow::anyhow!(
-            "Missing required field 'file' in multipart form"
-        ))
-    })?;
+    let audio_data = audio_bytes
+        .ok_or_else(|| AppError::bad_request("Missing required field 'file' in multipart form"))?;
+    if word_timestamps && response_format != "verbose_json" {
+        return Err(AppError::bad_request(
+            "timestamp_granularities[]=word requires response_format=verbose_json",
+        ));
+    }
 
     // Write audio bytes to a temporary file so the audio loader can read it
     let ext = filename
@@ -214,7 +261,16 @@ async fn transcribe_audio(
         .to_string();
 
     // Validate language
-    state.model.validate_language(&lang).map_err(AppError)?;
+    state
+        .model
+        .validate_language(&lang)
+        .map_err(|e| AppError::bad_request(format!("{e:#}")))?;
+    if word_timestamps && !state.model.supports_word_timestamps() {
+        return Err(AppError::bad_request(
+            "This model has no word timestamp head; timestamp_granularities[]=word \
+             is not available.",
+        ));
+    }
 
     let sample_rate = state.model.mel_cfg.sample_rate;
     let samples =
@@ -222,15 +278,30 @@ async fn transcribe_audio(
 
     let duration_s = samples.len() as f64 / sample_rate as f64;
 
-    let text = state.model.transcribe(
+    let result = state.model.transcribe_detailed(
         &samples,
         &TranscribeOptions {
             language: &lang,
             punctuation,
             transcript_mode: None,
             max_tokens: state.max_tokens,
+            word_timestamps,
         },
     )?;
+    if let Some(error) = &result.alignment_error {
+        tracing::warn!("Word timestamps are incomplete: {}", error);
+    }
+    let text = result.text;
+    let words = result.words.map(|words| {
+        words
+            .into_iter()
+            .map(|w| WordTimestamp {
+                word: w.text,
+                start: w.start,
+                end: w.end,
+            })
+            .collect()
+    });
 
     drop(state); // release model lock before building response
 
@@ -256,6 +327,7 @@ async fn transcribe_audio(
                 duration: duration_s,
                 text,
                 segments: vec![segment],
+                words,
             })
             .into_response()
         }
@@ -368,6 +440,8 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/v1/audio/transcriptions", post(transcribe_audio))
         .route("/health", get(health))
+        // Axum's default request body limit is 2 MB — about a minute of WAV.
+        .layer(DefaultBodyLimit::max(args.max_upload_mb * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state);

@@ -72,6 +72,19 @@ impl Array {
         unsafe { Self::from_ptr(ptr) }
     }
 
+    /// Create an array of any dtype from raw little-endian bytes (copied).
+    pub fn from_bytes(bytes: &[u8], shape: &[i32], dtype: mlx_dtype) -> Self {
+        let ptr = unsafe {
+            ffi::mlx_array_new_data(
+                bytes.as_ptr() as *const c_void,
+                shape.as_ptr(),
+                shape.len() as i32,
+                dtype,
+            )
+        };
+        unsafe { Self::from_ptr(ptr) }
+    }
+
     /// Create a 1-D int32 index array from a Rust slice.
     pub fn from_slice_i32(data: &[i32]) -> Self {
         let shape = [data.len() as i32];
@@ -145,6 +158,16 @@ impl Array {
         unsafe { *ptr }
     }
 
+    /// Copy all values of a uint32 array (e.g. an argmax result) to a Rust
+    /// `Vec<u32>`.  Calls `eval()` first.
+    pub fn to_vec_u32(&self) -> Vec<u32> {
+        self.eval();
+        let n = self.size();
+        let ptr = unsafe { ffi::mlx_array_data_uint32(self.ptr) };
+        assert!(!ptr.is_null(), "mlx_array_data_uint32 returned null");
+        unsafe { std::slice::from_raw_parts(ptr, n).to_vec() }
+    }
+
     /// Read the index of the maximum element (argmax over flattened array).
     /// Convenience for greedy decoding.
     pub fn argmax_flat(&self) -> i64 {
@@ -152,6 +175,18 @@ impl Array {
         am.eval();
         let ptr = unsafe { ffi::mlx_array_data_int32(am.ptr) };
         unsafe { *ptr as i64 }
+    }
+}
+
+/// Evaluate several arrays in one pass.
+pub fn eval_all(arrays: &[&Array]) {
+    let vec = unsafe { ffi::mlx_vector_array_new() };
+    for a in arrays {
+        unsafe { ffi::mlx_vector_array_append_value(vec, a.ptr) };
+    }
+    unsafe {
+        ffi::mlx_eval(vec);
+        ffi::mlx_vector_array_free(vec);
     }
 }
 

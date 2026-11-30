@@ -44,6 +44,11 @@ struct Args {
     #[arg(long, default_value = "448")]
     max_tokens: usize,
 
+    /// Also print the start and end time of every word, one word per line
+    /// after the transcript (cohere_asr_v2 models only)
+    #[arg(long)]
+    word_timestamps: bool,
+
     /// Log verbosity (-v for debug, -vv for trace)
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -71,7 +76,9 @@ fn main() -> Result<()> {
 }
 
 fn run(args: &Args) -> Result<()> {
+    let started = std::time::Instant::now();
     let model = Model::load(&args.model_dir)?;
+    tracing::info!("Model loaded in {:.3}s", started.elapsed().as_secs_f64());
 
     model.validate_language(&args.language)?;
     if let Some(mode) = &args.transcript_mode {
@@ -83,6 +90,7 @@ fn run(args: &Args) -> Result<()> {
         punctuation: !args.no_punctuation,
         transcript_mode: args.transcript_mode.as_deref(),
         max_tokens: args.max_tokens,
+        word_timestamps: args.word_timestamps,
     };
 
     for audio_path in &args.audio_files {
@@ -100,9 +108,16 @@ fn run(args: &Args) -> Result<()> {
         );
 
         let started = std::time::Instant::now();
-        let transcript = model.transcribe(&samples, &opts)?;
-        tracing::info!("Transcribed in {:.2}s", started.elapsed().as_secs_f64());
-        println!("{}", transcript);
+        let result = model.transcribe_detailed(&samples, &opts)?;
+        tracing::info!("Transcribed in {:.3}s", started.elapsed().as_secs_f64());
+        println!("{}", result.text);
+        if let Some(error) = &result.alignment_error {
+            tracing::warn!("Word timestamps are incomplete: {}", error);
+        }
+        // start, end (seconds), word
+        for word in result.words.iter().flatten() {
+            println!("{:7.2} {:7.2}  {}", word.start, word.end, word.text);
+        }
     }
     Ok(())
 }

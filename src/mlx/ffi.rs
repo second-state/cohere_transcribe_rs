@@ -100,6 +100,7 @@ extern "C" {
     pub fn mlx_array_eval(arr: mlx_array) -> c_int;
     pub fn mlx_array_data_float32(arr: mlx_array) -> *const c_float;
     pub fn mlx_array_data_int32(arr: mlx_array) -> *const i32;
+    pub fn mlx_array_data_uint32(arr: mlx_array) -> *const u32;
 
     // -----------------------------------------------------------------------
     // Device
@@ -261,6 +262,7 @@ extern "C" {
     // Math functions
     pub fn mlx_sigmoid(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
     pub fn mlx_maximum(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> c_int;
+    pub fn mlx_erf(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
     pub fn mlx_sqrt(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
     pub fn mlx_rsqrt(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
     pub fn mlx_reciprocal(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
@@ -344,4 +346,13 @@ extern "C" {
     pub fn mlx_vector_array_new() -> mlx_vector_array;
     pub fn mlx_vector_array_free(vec: mlx_vector_array) -> c_int;
     pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) -> c_int;
+
+    // -----------------------------------------------------------------------
+    // Memory
+    // -----------------------------------------------------------------------
+    pub fn mlx_clear_cache() -> c_int;
+    pub fn mlx_get_cache_memory(res: *mut usize) -> c_int;
+
+    /// Evaluate several arrays in one pass.
+    pub fn mlx_eval(outputs: mlx_vector_array) -> c_int;
 }

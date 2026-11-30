@@ -27,11 +27,6 @@ fn pt_conv2d_to_mlx(w: Array) -> Array {
     ops::transpose(&w, &[0, 2, 3, 1])
 }
 
-/// PyTorch Conv1d weight: (O, I/g, kW) → MLX: (O, kW, I/g)
-fn pt_conv1d_to_mlx(w: Array) -> Array {
-    ops::transpose(&w, &[0, 2, 1])
-}
-
 /// Add a (C,) bias to an NHWC array by broadcasting over N, H, W.
 fn add_bias_nhwc(x: &Array, bias: &Array) -> Array {
     let c = bias.dim(0);
@@ -201,15 +196,13 @@ impl GatedFeedForward {
 //   pointwise_conv1 → GLU → depthwise_conv → BatchNorm → SiLU → pointwise_conv2
 // ---------------------------------------------------------------------------
 struct ConformerConv {
-    pw1_w: Array, // (2*d_model, 1, d_model) after MLX transpose
+    pw1_w: Array, // (2*d_model, d_model) — pointwise convs are plain linears
     pw1_b: Array,
-    dw_w: Array, // (d_model, kW, 1) after MLX transpose
+    // Depthwise conv with the eval-mode BatchNorm folded in:
+    //   dw_taps[j]: (d_model,) weights of kernel tap j, dw_b: (d_model,)
+    dw_taps: Vec<Array>,
     dw_b: Array,
-    // BatchNorm folded to a per-channel affine at load time:
-    //   y = x * bn_scale + bn_shift
-    bn_scale: Array,
-    bn_shift: Array,
-    pw2_w: Array, // (d_model, 1, d_model) after MLX transpose
+    pw2_w: Array, // (d_model, d_model)
     pw2_b: Array,
     d_model: i32,
 }
@@ -219,8 +212,16 @@ impl ConformerConv {
         let get = |n: &str| -> Result<Array> {
             Ok(weights.get(&format!("{}{}", prefix, n))?.shallow_clone())
         };
+        // PyTorch Conv1d weight (O, I, 1) → linear weight (O, I)
+        let pointwise = |n: &str| -> Result<Array> {
+            let w = get(n)?;
+            Ok(ops::reshape(&w, &[w.dim(0), w.dim(1)]))
+        };
 
-        // scale = w / sqrt(var + eps), shift = b - mean * scale
+        // BatchNorm (eval): y = x * scale + shift, with
+        //   scale = w / sqrt(var + eps), shift = b - mean * scale.
+        // It directly follows the depthwise conv, so both fold into the conv:
+        //   weight' = weight * scale, bias' = bias * scale + shift.
         let eps = Array::from_data_f32(&[1e-5f32], &[1]);
         let inv_std = ops::rsqrt(&ops::add(&get("batch_norm.running_var")?, &eps));
         let bn_scale = ops::mul(&get("batch_norm.weight")?, &inv_std);
@@ -228,26 +229,41 @@ impl ConformerConv {
             &get("batch_norm.bias")?,
             &ops::mul(&get("batch_norm.running_mean")?, &bn_scale),
         );
-        bn_scale.eval();
-        bn_shift.eval();
+
+        // PyTorch depthwise weight (C, 1, kW) → one (C,) vector per tap
+        let dw_w = get("depthwise_conv.weight")?;
+        let kw = dw_w.dim(2);
+        let dw_w = ops::mul(
+            &ops::reshape(&dw_w, &[d_model, kw]),
+            &ops::reshape(&bn_scale, &[d_model, 1]),
+        );
+        let dw_taps: Vec<Array> = (0..kw)
+            .map(|j| {
+                let tap = ops::reshape(&ops::slice(&dw_w, &[0, j], &[d_model, j + 1]), &[d_model]);
+                tap.eval();
+                tap
+            })
+            .collect();
+        let dw_b = ops::add(
+            &ops::mul(&get("depthwise_conv.bias")?, &bn_scale),
+            &bn_shift,
+        );
+        dw_b.eval();
 
         Ok(Self {
-            pw1_w: pt_conv1d_to_mlx(get("pointwise_conv1.weight")?),
+            pw1_w: pointwise("pointwise_conv1.weight")?,
             pw1_b: get("pointwise_conv1.bias")?,
-            dw_w: pt_conv1d_to_mlx(get("depthwise_conv.weight")?),
-            dw_b: get("depthwise_conv.bias")?,
-            bn_scale,
-            bn_shift,
-            pw2_w: pt_conv1d_to_mlx(get("pointwise_conv2.weight")?),
+            dw_taps,
+            dw_b,
+            pw2_w: pointwise("pointwise_conv2.weight")?,
             pw2_b: get("pointwise_conv2.bias")?,
             d_model,
         })
     }
 
     fn forward(&self, x: &Array) -> Array {
-        // x: (B, T, d_model) — already NLC (channels-last) for MLX conv1d.
-        // (C,) biases broadcast over the trailing channel dim.
-        let x = ops::add(&ops::conv1d(x, &self.pw1_w, 1, 0, 1), &self.pw1_b);
+        // x: (B, T, d_model)
+        let x = ops::linear(x, &self.pw1_w, &self.pw1_b);
 
         // GLU: split along last dim, gate with sigmoid
         let (b, t) = (x.dim(0), x.dim(1));
@@ -255,18 +271,21 @@ impl ConformerConv {
         let gate = ops::slice(&x, &[0, 0, self.d_model], &[b, t, 2 * self.d_model]);
         let x = ops::mul(&a, &ops::sigmoid(&gate));
 
-        // Depthwise conv1d: kernel size inferred from weight shape (O, kW, 1)
-        let kw = self.dw_w.dim(1);
+        // Depthwise conv (+ folded BatchNorm) as a sum of shifted copies:
+        //   y[t] = bias + Σ_j w[j] * x[t + j - pad]
+        // A grouped conv1d with one group per channel is much slower here.
+        let kw = self.dw_taps.len() as i32;
         let pad = (kw - 1) / 2;
-        let x = ops::add(
-            &ops::conv1d(&x, &self.dw_w, 1, pad, self.d_model),
-            &self.dw_b,
-        );
+        let zeros = ops::zeros(&[b, pad, self.d_model]);
+        let padded = ops::cat(&[&zeros, &x, &zeros], 1);
+        let mut y = self.dw_b.shallow_clone();
+        for (j, tap) in self.dw_taps.iter().enumerate() {
+            let j = j as i32;
+            let shifted = ops::slice(&padded, &[0, j, 0], &[b, j + t, self.d_model]);
+            y = ops::add(&y, &ops::mul(&shifted, tap));
+        }
 
-        // BatchNorm (eval mode) + SiLU
-        let x = ops::silu(&ops::add(&ops::mul(&x, &self.bn_scale), &self.bn_shift));
-
-        ops::add(&ops::conv1d(&x, &self.pw2_w, 1, 0, 1), &self.pw2_b)
+        ops::linear(&ops::silu(&y), &self.pw2_w, &self.pw2_b)
     }
 }
 
@@ -427,15 +446,32 @@ impl ConformerEncoderV2 {
 
     /// x: (1, n_mels, T) → (1, T', d_model)
     pub fn forward(&self, x: &Array) -> Array {
+        self.forward_with_taps(x, &[]).0
+    }
+
+    /// As `forward`, also returning the output of each encoder block listed
+    /// in `tap_layers` (before the final norm) — the states the word
+    /// timestamp heads read.
+    pub fn forward_with_taps(&self, x: &Array, tap_layers: &[usize]) -> (Array, Vec<Array>) {
         let mut x = self.pre_encode.forward(x);
 
         let t_prime = x.dim(1);
         let (cos, sin) = rope_tables(0, t_prime, self.head_dim, self.rope_theta);
 
-        for layer in &self.layers {
+        let mut taps: Vec<Option<Array>> = tap_layers.iter().map(|_| None).collect();
+        for (i, layer) in self.layers.iter().enumerate() {
             x = layer.forward(&x, &cos, &sin, self.eps, self.ff_scale);
+            for (tap, &tap_layer) in taps.iter_mut().zip(tap_layers) {
+                if tap_layer == i {
+                    *tap = Some(x.shallow_clone());
+                }
+            }
         }
 
-        ops::rms_norm(&x, &self.final_norm, self.eps)
+        let taps = taps
+            .into_iter()
+            .map(|t| t.expect("tap layer index out of range"))
+            .collect();
+        (ops::rms_norm(&x, &self.final_norm, self.eps), taps)
     }
 }

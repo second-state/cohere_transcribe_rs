@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use tch::{Kind, Tensor};
 
 use crate::config::V2Config;
-use crate::weights::Weights;
+use crate::weights::{build_parallel, Weights};
 
 // ---------------------------------------------------------------------------
 // Helpers shared with src/decoder_v2.rs
@@ -21,8 +21,10 @@ pub(crate) fn linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Tensor {
 
 /// RMSNorm over the last dimension: x / sqrt(mean(x²) + eps) * w
 pub(crate) fn rms_norm(x: &Tensor, w: &Tensor, eps: f64) -> Tensor {
-    let ms = (x * x).mean_dim(Some(&[-1i64][..]), true, Kind::Float);
-    x * (ms + eps).rsqrt() * w
+    // mean(x²) = ‖x‖² / d — one pass over x instead of squaring into a temporary
+    let d = x.size().last().copied().unwrap() as f64;
+    let norm = x.norm_scalaropt_dim(2.0, &[-1i64][..], true);
+    x * (norm.square() / d + eps).rsqrt() * w
 }
 
 /// Rotary position tables: (cos, sin), each (n_pos, head_dim), for positions
@@ -59,20 +61,31 @@ pub(crate) fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: Batch norm 1d (eval mode)
-// x: (B, C, T)
+// Helper: depthwise Conv2d, kernel 3×3, stride 2, padding 1
+// x: (B, C, H, W), w: (C, 1, 3, 3), b: (C,)
+//
+// Computed as a sum of the nine strided, weighted copies of the input rather
+// than a grouped conv2d: without oneDNN (e.g. macOS arm64) libtorch runs
+// grouped convolutions one group at a time.
 // ---------------------------------------------------------------------------
-fn batch_norm_eval(
-    x: &Tensor,
-    weight: &Tensor,
-    bias: &Tensor,
-    running_mean: &Tensor,
-    running_var: &Tensor,
-) -> Tensor {
-    let eps = 1e-5f64;
-    let inv_std = (running_var + eps).sqrt().reciprocal();
-    let x_norm = (x - running_mean.view([1, -1, 1])) * inv_std.view([1, -1, 1]);
-    x_norm * weight.view([1, -1, 1]) + bias.view([1, -1, 1])
+fn depthwise_conv2d_3x3_s2(x: &Tensor, w: &Tensor, b: &Tensor) -> Tensor {
+    let (batch, c, h, wd) = x.size4().unwrap();
+    let (out_h, out_w) = ((h - 1) / 2 + 1, (wd - 1) / 2 + 1);
+    let padded = x.constant_pad_nd([1, 1, 1, 1]);
+    let mut y = b
+        .view([1, c, 1, 1])
+        .expand([batch, c, out_h, out_w], false)
+        .contiguous();
+    for i in 0..3 {
+        for j in 0..3 {
+            let tap = padded
+                .slice(2, i, i + 2 * out_h - 1, 2)
+                .slice(3, j, j + 2 * out_w - 1, 2);
+            // y += tap * w[:, 0, i, j], in place
+            let _ = y.addcmul_(&tap, &w.select(3, j).select(2, i).view([1, c, 1, 1]));
+        }
+    }
+    y
 }
 
 // ---------------------------------------------------------------------------
@@ -91,11 +104,10 @@ struct ConvSubsampling {
     c6_b: Tensor,
     out_w: Tensor,
     out_b: Tensor,
-    conv_channels: i64,
 }
 
 impl ConvSubsampling {
-    fn load(weights: &Weights, prefix: &str, conv_channels: i64) -> Result<Self> {
+    fn load(weights: &Weights, prefix: &str) -> Result<Self> {
         let w = |n: &str| -> Result<Tensor> {
             Ok(weights.get(&format!("{}{}", prefix, n))?.shallow_clone())
         };
@@ -112,7 +124,6 @@ impl ConvSubsampling {
             c6_b: w("conv.6.bias")?,
             out_w: w("out.weight")?,
             out_b: w("out.bias")?,
-            conv_channels,
         })
     }
 
@@ -124,26 +135,10 @@ impl ConvSubsampling {
         let x = x
             .conv2d(&self.c0_w, Some(&self.c0_b), &[2, 2], &[1, 1], &[1, 1], 1)
             .silu();
-        let x = x
-            .conv2d(
-                &self.c2_w,
-                Some(&self.c2_b),
-                &[2, 2],
-                &[1, 1],
-                &[1, 1],
-                self.conv_channels,
-            )
+        let x = depthwise_conv2d_3x3_s2(&x, &self.c2_w, &self.c2_b)
             .conv2d(&self.c3_w, Some(&self.c3_b), &[1, 1], &[0, 0], &[1, 1], 1)
             .silu();
-        let x = x
-            .conv2d(
-                &self.c5_w,
-                Some(&self.c5_b),
-                &[2, 2],
-                &[1, 1],
-                &[1, 1],
-                self.conv_channels,
-            )
+        let x = depthwise_conv2d_3x3_s2(&x, &self.c5_w, &self.c5_b)
             .conv2d(&self.c6_w, Some(&self.c6_b), &[1, 1], &[0, 0], &[1, 1], 1)
             .silu();
 
@@ -159,39 +154,34 @@ impl ConvSubsampling {
 // Gated feed-forward: down(silu(gate(x)) * up(x))
 // Encoder layers carry biases; decoder layers do not.
 // ---------------------------------------------------------------------------
-pub(crate) struct GatedFeedForward {
-    gate_w: Tensor,
-    gate_b: Option<Tensor>,
-    up_w: Tensor,
-    up_b: Option<Tensor>,
+struct GatedFeedForward {
+    // gate_proj and up_proj read the same input, so their weights are stacked
+    // into one (2 * hidden, d_model) projection: one product instead of two.
+    gate_up_w: Tensor,
+    gate_up_b: Tensor,
     down_w: Tensor,
-    down_b: Option<Tensor>,
+    down_b: Tensor,
+    hidden: i64,
 }
 
 impl GatedFeedForward {
-    pub(crate) fn load(weights: &Weights, prefix: &str) -> Result<Self> {
-        let w = |n: &str| -> Result<Tensor> {
-            Ok(weights.get(&format!("{}{}", prefix, n))?.shallow_clone())
-        };
-        let opt = |n: &str| -> Option<Tensor> {
-            weights
-                .get_opt(&format!("{}{}", prefix, n))
-                .map(|t| t.shallow_clone())
-        };
+    fn load(weights: &Weights, prefix: &str) -> Result<Self> {
+        let w = |n: &str| -> Result<&Tensor> { weights.get(&format!("{}{}", prefix, n)) };
+        let gate_w = w("gate_proj.weight")?;
         Ok(Self {
-            gate_w: w("gate_proj.weight")?,
-            gate_b: opt("gate_proj.bias"),
-            up_w: w("up_proj.weight")?,
-            up_b: opt("up_proj.bias"),
-            down_w: w("down_proj.weight")?,
-            down_b: opt("down_proj.bias"),
+            gate_up_w: Tensor::cat(&[gate_w, w("up_proj.weight")?], 0),
+            gate_up_b: Tensor::cat(&[w("gate_proj.bias")?, w("up_proj.bias")?], 0),
+            down_w: w("down_proj.weight")?.shallow_clone(),
+            down_b: w("down_proj.bias")?.shallow_clone(),
+            hidden: gate_w.size()[0],
         })
     }
 
-    pub(crate) fn forward(&self, x: &Tensor) -> Tensor {
-        let gate = linear(x, &self.gate_w, self.gate_b.as_ref()).silu();
-        let up = linear(x, &self.up_w, self.up_b.as_ref());
-        linear(&(gate * up), &self.down_w, self.down_b.as_ref())
+    fn forward(&self, x: &Tensor) -> Tensor {
+        let gate_up = linear(x, &self.gate_up_w, Some(&self.gate_up_b));
+        let gate = gate_up.narrow(-1, 0, self.hidden).silu();
+        let up = gate_up.narrow(-1, self.hidden, self.hidden);
+        linear(&(gate * up), &self.down_w, Some(&self.down_b))
     }
 }
 
@@ -200,15 +190,12 @@ impl GatedFeedForward {
 //   pointwise_conv1 → GLU → depthwise_conv → BatchNorm → SiLU → pointwise_conv2
 // ---------------------------------------------------------------------------
 struct ConformerConv {
-    pw1_w: Tensor,
+    pw1_w: Tensor, // (2*d_model, d_model) — pointwise convs are plain linears
     pw1_b: Tensor,
-    dw_w: Tensor,
-    dw_b: Tensor,
-    bn_w: Tensor,
-    bn_b: Tensor,
-    bn_rm: Tensor,
-    bn_rv: Tensor,
-    pw2_w: Tensor,
+    // Depthwise conv with the eval-mode BatchNorm folded in
+    dw_w: Tensor,  // (d_model, kW)
+    dw_b: Tensor,  // (d_model,)
+    pw2_w: Tensor, // (d_model, d_model)
     pw2_b: Tensor,
     d_model: i64,
 }
@@ -218,46 +205,49 @@ impl ConformerConv {
         let w = |n: &str| -> Result<Tensor> {
             Ok(weights.get(&format!("{}{}", prefix, n))?.shallow_clone())
         };
+        // Conv1d weight (O, I, 1) → linear weight (O, I)
+        let pointwise = |n: &str| -> Result<Tensor> { Ok(w(n)?.squeeze_dim(2).contiguous()) };
+
+        // BatchNorm (eval): y = x * scale + shift, with
+        //   scale = w / sqrt(var + eps), shift = b - mean * scale.
+        // It directly follows the depthwise conv, so both fold into the conv:
+        //   weight' = weight * scale, bias' = bias * scale + shift.
+        let bn_scale = w("batch_norm.weight")? * (w("batch_norm.running_var")? + 1e-5f64).rsqrt();
+        let bn_shift = w("batch_norm.bias")? - w("batch_norm.running_mean")? * &bn_scale;
+        let dw_w = w("depthwise_conv.weight")?.squeeze_dim(1) * bn_scale.unsqueeze(1);
+        let dw_b = w("depthwise_conv.bias")? * &bn_scale + bn_shift;
+
         Ok(Self {
-            pw1_w: w("pointwise_conv1.weight")?,
+            pw1_w: pointwise("pointwise_conv1.weight")?,
             pw1_b: w("pointwise_conv1.bias")?,
-            dw_w: w("depthwise_conv.weight")?,
-            dw_b: w("depthwise_conv.bias")?,
-            bn_w: w("batch_norm.weight")?,
-            bn_b: w("batch_norm.bias")?,
-            bn_rm: w("batch_norm.running_mean")?,
-            bn_rv: w("batch_norm.running_var")?,
-            pw2_w: w("pointwise_conv2.weight")?,
+            dw_w,
+            dw_b,
+            pw2_w: pointwise("pointwise_conv2.weight")?,
             pw2_b: w("pointwise_conv2.bias")?,
             d_model,
         })
     }
 
     fn forward(&self, x: &Tensor) -> Tensor {
-        // x: (B, T, d_model) → (B, d_model, T)
-        let x = x.transpose(1, 2);
+        // x: (B, T, d_model)
+        let x = linear(x, &self.pw1_w, Some(&self.pw1_b));
 
-        let x = x.conv1d(&self.pw1_w, Some(&self.pw1_b), &[1], &[0], &[1], 1);
+        // GLU along the channel dim: x[..., :d] * sigmoid(x[..., d:])
+        let x = x.narrow(2, 0, self.d_model) * x.narrow(2, self.d_model, self.d_model).sigmoid();
 
-        // GLU along dim 1: x[:, :d] * sigmoid(x[:, d:])
-        let x = x.narrow(1, 0, self.d_model) * x.narrow(1, self.d_model, self.d_model).sigmoid();
-
-        // Depthwise conv as unfold + weighted sum rather than a grouped
-        // conv1d: without oneDNN (e.g. macOS arm64) libtorch runs grouped
-        // convolutions one group at a time, costing tens of ms per layer.
-        let kernel_size = self.dw_w.size()[2];
+        // Depthwise conv (+ folded BatchNorm) as unfold + weighted sum rather
+        // than a grouped conv1d: without oneDNN (e.g. macOS arm64) libtorch
+        // runs grouped convolutions one group at a time, costing tens of ms
+        // per layer.
+        let kernel_size = self.dw_w.size()[1];
         let pad = (kernel_size - 1) / 2;
-        let windows = x.constant_pad_nd([pad, pad]).unfold(2, kernel_size, 1); // (B, C, T, k)
-        let x = (windows * self.dw_w.view([1, self.d_model, 1, kernel_size])).sum_dim_intlist(
-            Some(&[-1i64][..]),
-            false,
-            Kind::Float,
-        ) + self.dw_b.view([1, -1, 1]);
+        let windows = x
+            .constant_pad_nd([0, 0, pad, pad])
+            .unfold(1, kernel_size, 1); // (B, T, C, k)
+        let x = (windows * &self.dw_w).sum_dim_intlist(Some(&[-1i64][..]), false, Kind::Float)
+            + &self.dw_b;
 
-        let x = batch_norm_eval(&x, &self.bn_w, &self.bn_b, &self.bn_rm, &self.bn_rv).silu();
-
-        let x = x.conv1d(&self.pw2_w, Some(&self.pw2_b), &[1], &[0], &[1], 1);
-        x.transpose(1, 2)
+        linear(&x.silu(), &self.pw2_w, Some(&self.pw2_b))
     }
 }
 
@@ -265,9 +255,9 @@ impl ConformerConv {
 // Rotary self-attention with QK-norm
 // ---------------------------------------------------------------------------
 struct RopeAttn {
-    q_w: Tensor,
-    k_w: Tensor,
-    v_w: Tensor,
+    // linear_q, linear_k and linear_v read the same input, so their weights
+    // are stacked into one (3 * d_model, d_model) projection.
+    qkv_w: Tensor,
     out_w: Tensor,
     out_b: Tensor,
     q_norm_w: Tensor, // (head_dim,)
@@ -282,9 +272,14 @@ impl RopeAttn {
             Ok(weights.get(&format!("{}{}", prefix, n))?.shallow_clone())
         };
         Ok(Self {
-            q_w: w("linear_q.weight")?,
-            k_w: w("linear_k.weight")?,
-            v_w: w("linear_v.weight")?,
+            qkv_w: Tensor::cat(
+                &[
+                    w("linear_q.weight")?,
+                    w("linear_k.weight")?,
+                    w("linear_v.weight")?,
+                ],
+                0,
+            ),
             out_w: w("linear_out.weight")?,
             out_b: w("linear_out.bias")?,
             q_norm_w: w("q_norm.weight")?,
@@ -295,13 +290,15 @@ impl RopeAttn {
     }
 
     fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor, eps: f64) -> Tensor {
-        let (b, t, _) = x.size3().unwrap();
-        let split =
-            |z: Tensor| -> Tensor { z.view([b, t, self.n_heads, self.d_k]).transpose(1, 2) };
-
-        let q = split(linear(x, &self.q_w, None));
-        let k = split(linear(x, &self.k_w, None));
-        let v = split(linear(x, &self.v_w, None));
+        let (b, t, d_model) = x.size3().unwrap();
+        // (B, T, 3 * d_model) → three (B, H, T, d_k) tensors
+        let qkv = linear(x, &self.qkv_w, None);
+        let split = |i: i64| -> Tensor {
+            qkv.narrow(-1, i * d_model, d_model)
+                .view([b, t, self.n_heads, self.d_k])
+                .transpose(1, 2)
+        };
+        let (q, k, v) = (split(0), split(1), split(2));
 
         // Normalise per head, then rotate
         let q = apply_rope(&rms_norm(&q, &self.q_norm_w, eps), cos, sin);
@@ -382,19 +379,13 @@ impl ConformerEncoderV2 {
         let d_model = enc.hidden_size as i64;
         let n_heads = enc.num_attention_heads as i64;
 
-        let pre_encode = ConvSubsampling::load(
-            weights,
-            "encoder.pre_encode.",
-            enc.subsampling_conv_channels as i64,
-        )?;
+        let pre_encode = ConvSubsampling::load(weights, "encoder.pre_encode.")?;
 
-        let mut layers = Vec::with_capacity(enc.num_hidden_layers);
-        for i in 0..enc.num_hidden_layers {
+        let layers = build_parallel(enc.num_hidden_layers, |i| {
             let prefix = format!("encoder.layers.{}.", i);
-            let layer = ConformerLayer::load(weights, &prefix, n_heads, d_model)
-                .with_context(|| format!("Loading ConformerLayer {}", i))?;
-            layers.push(layer);
-        }
+            ConformerLayer::load(weights, &prefix, n_heads, d_model)
+                .with_context(|| format!("Loading ConformerLayer {}", i))
+        })?;
 
         Ok(Self {
             pre_encode,
@@ -410,15 +401,32 @@ impl ConformerEncoderV2 {
     /// Encode mel features.
     /// x: (1, n_mels, T) → encoder_hs: (1, T', d_model)
     pub fn forward(&self, x: &Tensor) -> Tensor {
+        self.forward_with_taps(x, &[]).0
+    }
+
+    /// As `forward`, also returning the output of each encoder block listed
+    /// in `tap_layers` (before the final norm) — the states the word
+    /// timestamp heads read.
+    pub fn forward_with_taps(&self, x: &Tensor, tap_layers: &[usize]) -> (Tensor, Vec<Tensor>) {
         let mut x = self.pre_encode.forward(x);
 
         let t_prime = x.size()[1];
         let (cos, sin) = rope_tables(0, t_prime, self.head_dim, self.rope_theta);
 
-        for layer in &self.layers {
+        let mut taps: Vec<Option<Tensor>> = tap_layers.iter().map(|_| None).collect();
+        for (i, layer) in self.layers.iter().enumerate() {
             x = layer.forward(&x, &cos, &sin, self.eps, self.ff_scale);
+            for (tap, &tap_layer) in taps.iter_mut().zip(tap_layers) {
+                if tap_layer == i {
+                    *tap = Some(x.shallow_clone());
+                }
+            }
         }
 
-        rms_norm(&x, &self.final_norm, self.eps)
+        let taps = taps
+            .into_iter()
+            .map(|t| t.expect("tap layer index out of range"))
+            .collect();
+        (rms_norm(&x, &self.final_norm, self.eps), taps)
     }
 }
