@@ -8,14 +8,14 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     name = "transcribe",
+    version,
     about = "Cohere Transcribe ASR — Rust implementation",
     long_about = "Transcribe audio files using the Cohere Transcribe models.\n\n\
                   Model weights must be downloaded from HuggingFace, e.g.\n\
-                  https://huggingface.co/CohereLabs/cohere-transcribe-03-2026\n\n\
-                  For cohere-transcribe-03-2026, run \
-                  `python tools/extract_vocab.py --model_dir <model_dir>` once \
-                  to generate vocab.json before using this tool. Newer \
-                  cohere_asr_v2 (coscribe) models need no extra step."
+                  https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano\n\
+                  https://huggingface.co/CohereLabs/cohere-transcribe-2.0\n\n\
+                  The older cohere-transcribe-03-2026 model also needs a vocab.json: \
+                  run `python tools/extract_vocab.py --model_dir <model_dir>` once."
 )]
 struct Args {
     /// Path to the model directory (config.json, model.safetensors, and

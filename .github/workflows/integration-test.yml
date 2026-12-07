@@ -1,453 +1,199 @@
 name: Integration Tests
 
-# Run end-to-end transcription tests with real model weights.
+# End-to-end tests with real model weights. Manual dispatch only — run before a
+# release or after a change to the model code.
 #
-# Manual dispatch only — run on demand from the Actions tab.
-# Use this before a release or after significant model/inference changes.
-#
-# Model weights (~2.8 GB) are stored as a GitHub Actions cache entry populated
-# by the "seed-model-cache" job below.  On first run, set SEED_CACHE=true in
-# the workflow_dispatch inputs to download from HuggingFace and populate the cache.
+# The Cohere Transcribe 2.0 models are public, so no HuggingFace token is needed.
+# Each model repository ships 28 test clips and the reference output for them
+# (tests/samples.json); tools/check_samples.py runs the CLI on all of them and
+# compares transcripts and word timestamps.
 
 on:
   workflow_dispatch:
     inputs:
-      seed_cache:
-        description: "Download weights from HuggingFace and (re)populate the cache"
-        type: boolean
-        default: false
-      platform:
-        description: "Platform to test"
+      model:
+        description: "Model to test (the 2B model needs ~13 GB of RAM; the ARM and macOS runners have less)"
         type: choice
-        options: [linux-x86_64, linux-aarch64, macos-mlx, all]
-        default: linux-x86_64
+        options: [cohere-transcribe-2.0-nano, cohere-transcribe-2.0]
+        default: cohere-transcribe-2.0-nano
 
 env:
   CARGO_TERM_COLOR: always
-  MODEL_DIR: models/cohere-transcribe-03-2026
-  # Cache key — bump this string to force a cache refresh
-  MODEL_CACHE_KEY: cohere-model-weights-2026-03-v1
+  RUST_BACKTRACE: 1
+  MODEL: ${{ github.event.inputs.model || 'cohere-transcribe-2.0-nano' }}
+  MODEL_DIR: models/${{ github.event.inputs.model || 'cohere-transcribe-2.0-nano' }}
 
 jobs:
+  test:
+    name: Integration — ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
 
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Optional: populate model cache from HuggingFace.
-  # Run manually with seed_cache=true when weights change or cache expires.
-  # ─────────────────────────────────────────────────────────────────────────────
-  seed-model-cache:
-    name: Seed model cache from HuggingFace
-    if: github.event.inputs.seed_cache == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Same libtorch builds as the release packages (release.yml).
+          - platform: linux-x86_64
+            name: Linux x86_64 (libtorch)
+            os: ubuntu-latest
+            backend: tch
+            libtorch-key: libtorch-x86_64-2.7.1-second-state
+            libtorch-url: "https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-2.7.1.tar.gz"
+
+          # The second-state aarch64 libtorch needs SVE; GitHub's ARM runners have it.
+          - platform: linux-aarch64
+            name: Linux aarch64 (libtorch)
+            os: ubuntu-24.04-arm
+            backend: tch
+            libtorch-key: libtorch-aarch64-2.7.1-second-state
+            libtorch-url: "https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-2.7.1.tar.gz"
+
+          - platform: macos-mlx
+            name: macOS Apple Silicon (MLX)
+            os: macos-latest
+            backend: mlx
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: ${{ matrix.backend == 'mlx' && 'recursive' || 'false' }}
 
-      - name: Download weights from HuggingFace
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.platform }}-integ-cargo-${{ hashFiles('Cargo.toml') }}
+          restore-keys: ${{ matrix.platform }}-integ-cargo-
+
+      # ── libtorch (Linux) ────────────────────────────────────────────────────
+      - name: Cache libtorch
+        if: matrix.backend == 'tch'
+        id: cache-libtorch
+        uses: actions/cache@v4
+        with:
+          path: /opt/libtorch
+          key: ${{ matrix.libtorch-key }}
+
+      - name: Download libtorch
+        if: matrix.backend == 'tch' && steps.cache-libtorch.outputs.cache-hit != 'true'
         run: |
-          pip install --quiet huggingface_hub sentencepiece
+          url='${{ matrix.libtorch-url }}'
+          curl -fsSL --retry 3 -o /tmp/libtorch.pkg "$url"
+          case "$url" in
+            *.zip) sudo unzip -q /tmp/libtorch.pkg -d /opt ;;
+            *)     sudo tar xzf /tmp/libtorch.pkg -C /opt ;;
+          esac
+          rm /tmp/libtorch.pkg
+
+      # ── Model (public; cached between runs) ─────────────────────────────────
+      - name: Cache model
+        id: cache-model
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MODEL_DIR }}
+          key: model-${{ env.MODEL }}-v1
+          enableCrossOsArchive: true
+
+      - name: Download model and test clips from HuggingFace
+        if: steps.cache-model.outputs.cache-hit != 'true'
+        run: |
+          base="https://huggingface.co/CohereLabs/$MODEL/resolve/main"
+          fetch() {
+            mkdir -p "$(dirname "$MODEL_DIR/$1")"
+            curl -fsSL --retry 3 -o "$MODEL_DIR/$1" "$base/$1"
+          }
+          for f in config.json processor_config.json tokenizer.json model.safetensors tests/samples.json; do
+            fetch "$f"
+          done
           python3 -c "
-          from huggingface_hub import snapshot_download
-          snapshot_download('CohereLabs/cohere-transcribe-03-2026',
-                           local_dir='$MODEL_DIR',
-                           token='$HF_TOKEN')
-          "
-          python tools/extract_vocab.py --model_dir "$MODEL_DIR"
-          ls -lh "$MODEL_DIR/"
+          import json
+          for s in json.load(open('$MODEL_DIR/tests/samples.json'))['samples']:
+              print('tests/' + s['audio'])
+          " | while read -r f; do fetch "$f"; done
+          du -sh "$MODEL_DIR"
 
-      - name: Save model to Actions cache
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.MODEL_DIR }}
-          key: ${{ env.MODEL_CACHE_KEY }}
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Integration test — Linux x86_64, tch-backend
-  # ─────────────────────────────────────────────────────────────────────────────
-  test-linux-x86_64:
-    name: Integration — Linux x86_64
-    runs-on: ubuntu-latest
-    needs: [seed-model-cache]
-    # Run when: scheduled, or manual dispatch for this platform or 'all'.
-    # always() ensures the job runs even when seed-model-cache was skipped
-    # (cache already populated from a prior seed run).
-    if: |
-      always() && (
-        github.event_name == 'schedule' ||
-        github.event.inputs.platform == 'linux-x86_64' ||
-        github.event.inputs.platform == 'all'
-      )
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: linux-x86_64-integ-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: linux-x86_64-integ-cargo-
-
-      - name: Cache libtorch x86_64
-        id: cache-libtorch
-        uses: actions/cache@v4
-        with:
-          path: /opt/libtorch
-          key: libtorch-x86_64-cpu-2.7.0
-
-      - name: Download libtorch (if not cached)
-        if: steps.cache-libtorch.outputs.cache-hit != 'true'
+      # ── Build + unit tests ──────────────────────────────────────────────────
+      - name: Build and unit tests (libtorch)
+        if: matrix.backend == 'tch'
+        env:
+          LIBTORCH: /opt/libtorch
         run: |
-          curl -fsSL -o /tmp/libtorch.zip \
-            'https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.0%2Bcpu.zip'
-          sudo unzip -q /tmp/libtorch.zip -d /opt
-          rm /tmp/libtorch.zip
+          cargo build --release
+          cargo test --release --lib
 
-      - name: Restore model weights from cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.MODEL_DIR }}
-          key: ${{ env.MODEL_CACHE_KEY }}
-          fail-on-cache-miss: true
-
-      - name: Build both binaries
-        run: LIBTORCH=/opt/libtorch cargo build --release
-
-      - name: CLI — transcribe sample1.wav
-        run: |
-          result=$(./target/release/transcribe \
-            --model-dir "$MODEL_DIR" \
-            --language en \
-            tests/fixtures/sample1.wav)
-          echo "Transcript: $result"
-          # Verify output contains key words from the reference transcript
-          echo "$result" | grep -qi "contribution\|appreciate\|issue"
-
-      - name: CLI — transcribe sample2.wav (quick brown fox)
-        run: |
-          result=$(./target/release/transcribe \
-            --model-dir "$MODEL_DIR" \
-            --language en \
-            tests/fixtures/sample2.wav)
-          echo "Transcript: $result"
-          # Reference: "The quick brown fox jumps over the lazy dog."
-          echo "$result" | grep -qi "fox\|lazy\|dog"
-
-      - name: Server — start, health check, transcription, stop
-        run: |
-          # Start server in background
-          ./target/release/transcribe-server \
-            --model-dir "$MODEL_DIR" \
-            --port 18080 \
-            --verbose &
-          SERVER_PID=$!
-          echo "Server PID: $SERVER_PID"
-
-          # Wait for server ready (up to 120 s — model loading takes time)
-          for i in $(seq 1 120); do
-            if curl -sf http://localhost:18080/health > /dev/null 2>&1; then
-              echo "Server ready after ${i}s"; break
-            fi
-            sleep 1
-          done
-
-          # Health endpoint
-          curl -sf http://localhost:18080/health | grep -q '"ok"'
-          echo "Health OK"
-
-          # JSON response
-          json_resp=$(curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "language=en" \
-            -F "response_format=json")
-          echo "JSON: $json_resp"
-          echo "$json_resp" | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          assert 'text' in d, 'Missing text'
-          print('text:', d['text'])
-          "
-
-          # Text response
-          curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "response_format=text"
-          echo
-
-          # verbose_json response
-          curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "response_format=verbose_json" | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          assert d['task']=='transcribe'
-          assert 'text' in d and 'duration' in d and 'segments' in d
-          print('verbose_json OK — duration:', d['duration'])
-          "
-
-          kill $SERVER_PID
-          echo "All server integration tests passed"
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Integration test — Linux aarch64, tch-backend
-  # ─────────────────────────────────────────────────────────────────────────────
-  test-linux-aarch64:
-    name: Integration — Linux aarch64
-    runs-on: ubuntu-24.04-arm
-    if: |
-      always() && (
-        github.event_name == 'schedule' ||
-        github.event.inputs.platform == 'linux-aarch64' ||
-        github.event.inputs.platform == 'all'
-      )
-    needs: [seed-model-cache]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: linux-aarch64-integ-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: linux-aarch64-integ-cargo-
-
-      - name: Cache libtorch aarch64
-        id: cache-libtorch
-        uses: actions/cache@v4
-        with:
-          path: /opt/libtorch
-          key: libtorch-aarch64-2.7.1-second-state
-
-      - name: Download libtorch aarch64 (if not cached)
-        if: steps.cache-libtorch.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL -o /tmp/libtorch.tar.gz \
-            'https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-2.7.1.tar.gz'
-          sudo tar xzf /tmp/libtorch.tar.gz -C /opt
-          rm /tmp/libtorch.tar.gz
-
-      - name: Restore model weights from cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.MODEL_DIR }}
-          key: ${{ env.MODEL_CACHE_KEY }}
-          fail-on-cache-miss: true
-
-      - name: Build both binaries
-        run: LIBTORCH=/opt/libtorch cargo build --release
-
-      - name: Check SVE availability
-        id: sve
-        run: |
-          grep -q ' sve' /proc/cpuinfo && \
-            echo "available=true" >> "$GITHUB_OUTPUT" || \
-            echo "available=false" >> "$GITHUB_OUTPUT"
-
-      - name: CLI — transcribe sample2.wav
-        if: steps.sve.outputs.available == 'true'
-        run: |
-          result=$(./target/release/transcribe \
-            --model-dir "$MODEL_DIR" \
-            --language en \
-            tests/fixtures/sample2.wav)
-          echo "Transcript: $result"
-          echo "$result" | grep -qi "fox\|lazy\|dog"
-
-      - name: Server — start, health check, transcription, stop
-        if: steps.sve.outputs.available == 'true'
-        run: |
-          # Start server in background
-          ./target/release/transcribe-server \
-            --model-dir "$MODEL_DIR" \
-            --port 18080 \
-            --verbose &
-          SERVER_PID=$!
-          echo "Server PID: $SERVER_PID"
-
-          # Wait for server ready (up to 120 s — model loading takes time)
-          for i in $(seq 1 120); do
-            if curl -sf http://localhost:18080/health > /dev/null 2>&1; then
-              echo "Server ready after ${i}s"; break
-            fi
-            sleep 1
-          done
-
-          # Health endpoint
-          curl -sf http://localhost:18080/health | grep -q '"ok"'
-          echo "Health OK"
-
-          # JSON response
-          json_resp=$(curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "language=en" \
-            -F "response_format=json")
-          echo "JSON: $json_resp"
-          echo "$json_resp" | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          assert 'text' in d, 'Missing text'
-          print('text:', d['text'])
-          "
-
-          # Text response
-          curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "response_format=text"
-          echo
-
-          # verbose_json response
-          curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "response_format=verbose_json" | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          assert d['task']=='transcribe'
-          assert 'text' in d and 'duration' in d and 'segments' in d
-          print('verbose_json OK — duration:', d['duration'])
-          "
-
-          kill $SERVER_PID
-          echo "All server integration tests passed"
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Integration test — macOS Apple Silicon, mlx backend
-  # ─────────────────────────────────────────────────────────────────────────────
-  test-macos-mlx:
-    name: Integration — macOS Apple Silicon (mlx)
-    runs-on: macos-latest
-    if: |
-      always() && (
-        github.event_name == 'schedule' ||
-        github.event.inputs.platform == 'macos-mlx' ||
-        github.event.inputs.platform == 'all'
-      )
-    needs: [seed-model-cache]
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: macos-arm64-mlx-integ-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: macos-arm64-mlx-integ-cargo-
-
-      - name: Restore model weights from cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.MODEL_DIR }}
-          key: ${{ env.MODEL_CACHE_KEY }}
-          fail-on-cache-miss: true
-
-      - name: Build both binaries (MLX backend)
-        run: cargo build --release --no-default-features --features mlx
+      - name: Build and unit tests (MLX)
+        if: matrix.backend == 'mlx'
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
-
-      - name: Verify mlx.metallib was placed by build.rs
-        run: ls -lh target/release/mlx.metallib
-
-      - name: CLI — transcribe sample2.wav
         run: |
-          result=$(./target/release/transcribe \
-            --model-dir "$MODEL_DIR" \
-            --language en \
-            tests/fixtures/sample2.wav)
+          cargo build --release --no-default-features --features mlx
+          cargo test --release --lib --no-default-features --features mlx
+          test -f target/release/mlx.metallib
+
+      # ── CLI ─────────────────────────────────────────────────────────────────
+      - name: CLI — sample2.wav
+        run: |
+          result=$(./target/release/transcribe --model-dir "$MODEL_DIR" tests/fixtures/sample2.wav)
           echo "Transcript: $result"
-          echo "$result" | grep -qi "fox\|lazy\|dog"
+          test "$result" = "The quick brown fox jumps over the lazy dog."
 
-      - name: Server — start, health check, transcription, stop
+      - name: CLI — word timestamps
         run: |
-          # Start server in background
-          ./target/release/transcribe-server \
-            --model-dir "$MODEL_DIR" \
-            --port 18080 \
-            --verbose &
+          ./target/release/transcribe -m "$MODEL_DIR" --word-timestamps tests/fixtures/sample2.wav | tee /tmp/words.txt
+          test "$(wc -l < /tmp/words.txt)" -eq 10
+          grep -qE '^ +[0-9.]+ +[0-9.]+  dog\.$' /tmp/words.txt
+
+      - name: CLI — language detection and clean mode
+        run: |
+          result=$(./target/release/transcribe -m "$MODEL_DIR" --language auto --transcript-mode clean tests/fixtures/sample2.wav)
+          echo "Transcript: $result"
+          echo "$result" | grep -qi "quick brown fox"
+
+      - name: Official test samples (28 clips, verbatim + clean, word timestamps)
+        run: python3 tools/check_samples.py ./target/release/transcribe "$MODEL_DIR"
+
+      # ── Server ──────────────────────────────────────────────────────────────
+      - name: Server — health, transcription, word timestamps
+        run: |
+          ./target/release/transcribe-server --model-dir "$MODEL_DIR" --port 18080 &
           SERVER_PID=$!
-          echo "Server PID: $SERVER_PID"
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 
-          # Wait for server ready (up to 120 s — model loading takes time)
-          for i in $(seq 1 120); do
-            if curl -sf http://localhost:18080/health > /dev/null 2>&1; then
-              echo "Server ready after ${i}s"; break
-            fi
-            sleep 1
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:18080/health > /dev/null 2>&1 && break
+            sleep 2
           done
-
-          # Health endpoint
           curl -sf http://localhost:18080/health | grep -q '"ok"'
-          echo "Health OK"
 
-          # JSON response
-          json_resp=$(curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "language=en" \
-            -F "response_format=json")
-          echo "JSON: $json_resp"
-          echo "$json_resp" | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          assert 'text' in d, 'Missing text'
-          print('text:', d['text'])
+          url=http://localhost:18080/v1/audio/transcriptions
+
+          resp=$(curl -sf "$url" -F "file=@tests/fixtures/sample2.wav" -F "model=transcribe")
+          echo "json: $resp"
+          echo "$resp" | grep -q '"text":"The quick brown fox jumps over the lazy dog."'
+
+          resp=$(curl -sf "$url" -F "file=@tests/fixtures/sample2.wav" -F "model=transcribe" \
+            -F "response_format=text")
+          echo "text: $resp"
+          echo "$resp" | grep -q "quick brown fox"
+
+          resp=$(curl -sf "$url" -F "file=@tests/fixtures/sample2.wav" -F "model=transcribe" \
+            -F "response_format=verbose_json" -F "timestamp_granularities[]=word")
+          echo "verbose_json: $resp"
+          echo "$resp" | python3 -c "
+          import json, sys
+          words = json.load(sys.stdin)['words']
+          assert [w['word'] for w in words] == 'The quick brown fox jumps over the lazy dog.'.split(), words
+          assert all(0 <= w['start'] <= w['end'] <= 4.2 for w in words), words
           "
 
-          # Text response
-          curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "response_format=text"
-          echo
-
-          # verbose_json response
-          curl -sf \
-            -X POST http://localhost:18080/v1/audio/transcriptions \
-            -F "file=@tests/fixtures/sample2.wav;type=audio/wav" \
-            -F "model=cohere-transcribe" \
-            -F "response_format=verbose_json" | python3 -c "
-          import sys,json
-          d=json.load(sys.stdin)
-          assert d['task']=='transcribe'
-          assert 'text' in d and 'duration' in d and 'segments' in d
-          print('verbose_json OK — duration:', d['duration'])
-          "
-
-          kill $SERVER_PID
-          echo "All server integration tests passed"
+          # Word timestamps without verbose_json is a client error.
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$url" -F "file=@tests/fixtures/sample2.wav" \
+            -F "model=transcribe" -F "timestamp_granularities[]=word")
+          echo "word timestamps without verbose_json: HTTP $code"
+          test "$code" = 400

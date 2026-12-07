@@ -22,28 +22,46 @@ the reference Python implementation (see [Test](#4-test)).
 
 ---
 
-## Quick start (macOS Apple Silicon, MLX)
+## Quick start
 
-Needs Rust, CMake, and Xcode with the Metal toolchain — see [Build](#2-build) for the
-one-time setup and for Linux.
+Download a pre-built release — no Rust toolchain needed.
 
 ```bash
-# 1. Model
+# 1. Binaries (macOS Apple Silicon; see the table below for Linux)
+curl -LO https://github.com/second-state/cohere_transcribe_rs/releases/latest/download/transcribe-macos-aarch64.zip
+unzip transcribe-macos-aarch64.zip && cd transcribe-macos-aarch64
+
+# 2. Model (public, no login needed)
 pip install huggingface_hub
 huggingface-cli download CohereLabs/cohere-transcribe-2.0-nano \
   --local-dir models/cohere-transcribe-2.0-nano
 
-# 2. Build
-git submodule update --init --recursive
-cargo build --release --no-default-features --features mlx
-
 # 3. Run the CLI
-./target/release/transcribe --model-dir models/cohere-transcribe-2.0-nano tests/fixtures/sample2.wav
+curl -LO https://github.com/second-state/cohere_transcribe_rs/raw/main/tests/fixtures/sample2.wav
+./transcribe --model-dir models/cohere-transcribe-2.0-nano sample2.wav
 # The quick brown fox jumps over the lazy dog.
+
+# 4. …or the OpenAI-compatible server
+./transcribe-server --model-dir models/cohere-transcribe-2.0-nano --port 8080
 ```
 
-The rest of this README covers each step in detail, plus the
-[API server](#api-server) and [using the crate as a library](#use-as-a-library).
+| Platform | Package | Backend |
+|----------|---------|---------|
+| macOS Apple Silicon (macOS 14+) | `transcribe-macos-aarch64.zip` | MLX, Apple GPU |
+| Linux x86\_64 | `transcribe-linux-x86_64.zip` | libtorch, CPU (bundled) |
+| Linux aarch64 with SVE (Graviton3+, Ampere, …) | `transcribe-linux-aarch64.zip` | libtorch, CPU (bundled) |
+
+Each package contains `transcribe`, `transcribe-server`, and the runtime libraries they
+need; keep the files together. All packages are on the
+[releases page](https://github.com/second-state/cohere_transcribe_rs/releases). On Linux,
+set `OMP_NUM_THREADS` to the number of physical cores if the machine has
+efficiency cores or hyper-threading. For Linux aarch64 without SVE, or macOS with
+libtorch, build from source.
+
+The rest of this README covers the models, [building from source](#2-build), the
+[API server](#api-server) and [using the crate as a library](#use-as-a-library). Its
+examples use `./target/release/transcribe`, the path of a source build; with a release
+package that is `./transcribe`.
 
 ---
 
