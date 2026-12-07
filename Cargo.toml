@@ -1,9 +1,9 @@
 [package]
 name = "cohere-transcribe-rs"
-version = "0.1.1"
+version = "2.0.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Rust implementation for the CohereLabs/cohere-transcribe-03-2026 speech-to-text model. Includes a CLI and an OpenAI-compatible API server."
+description = "Rust implementation of the Cohere Transcribe 2.0 speech-to-text models, with word timestamps. Includes a CLI and an OpenAI-compatible API server."
 repository = "https://github.com/second-state/cohere_transcribe_rs"
 keywords = ["speech-to-text", "transcription", "asr", "mlx", "libtorch"]
 categories = ["multimedia::audio", "command-line-utilities"]

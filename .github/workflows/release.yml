@@ -1,16 +1,20 @@
 name: Release
 
 # Manual dispatch only.
-# Builds CLI + API-server binaries for all five platforms, bundles each with
+# Builds CLI + API-server binaries for three platforms, bundles each with
 # its native runtime library (libtorch on Linux, mlx.metallib on macOS), and
 # uploads the resulting zip files as assets of an existing GitHub Release.
-# The release matching the supplied tag must already exist before this runs.
+# The release matching the supplied tag must already exist before this runs;
+# the binaries are built from that tag.
+#
+# The Cohere Transcribe 2.0 models need nothing besides the files in their
+# HuggingFace repository, so the packages contain no model-specific files.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to upload assets to (e.g. v0.1.2)"
+        description: "Existing release tag to build and upload assets to (e.g. v2.0.0)"
         type: string
         required: true
 
@@ -20,43 +24,11 @@ env:
 jobs:
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # Download only the SentencePiece tokenizer file from HuggingFace (~800 KB)
-  # and convert it to vocab.json once; all build jobs share the artifact.
-  # ─────────────────────────────────────────────────────────────────────────────
-  generate-vocab:
-    name: Generate vocab.json
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download tokenizer from HuggingFace
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: |
-          pip install -q huggingface_hub sentencepiece
-          python3 -c "
-          from huggingface_hub import snapshot_download
-          snapshot_download('CohereLabs/cohere-transcribe-03-2026',
-                           local_dir='models/cohere-transcribe-03-2026',
-                           allow_patterns=['tokenizer.model'],
-                           token='$HF_TOKEN')
-          "
-          python tools/extract_vocab.py --model_dir models/cohere-transcribe-03-2026
-
-      - name: Upload vocab artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: vocab
-          path: models/cohere-transcribe-03-2026/vocab.json
-
-  # ─────────────────────────────────────────────────────────────────────────────
   # Build both binaries (transcribe CLI + transcribe-server) for each platform,
   # bundle with native libraries, and upload as a release asset zip.
   # ─────────────────────────────────────────────────────────────────────────────
   build:
     name: Build (${{ matrix.name }})
-    needs: generate-vocab
     permissions:
       contents: write
 
@@ -72,15 +44,6 @@ jobs:
             libtorch-url: >-
               https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-2.7.1.tar.gz
 
-          # ── Linux x86_64 — CUDA 12.6 libtorch ────────────────────────────
-          - os: ubuntu-latest
-            name: Linux x86_64 (CUDA)
-            backend: tch
-            asset-name: transcribe-linux-x86_64-cuda
-            needs-cuda: true
-            libtorch-url: >-
-              https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-x86_64-cuda12.6-2.7.1.tar.gz
-
           # ── Linux aarch64 — CPU libtorch (SVE256, Graviton3 / Altra) ─────
           - os: ubuntu-24.04-arm
             name: Linux aarch64
@@ -88,15 +51,6 @@ jobs:
             asset-name: transcribe-linux-aarch64
             libtorch-url: >-
               https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-2.7.1.tar.gz
-
-          # ── Linux aarch64 — CUDA 12.6 libtorch (Jetson / Grace) ─────────
-          - os: ubuntu-24.04-arm
-            name: Linux aarch64 (CUDA)
-            backend: tch
-            asset-name: transcribe-linux-aarch64-cuda
-            needs-cuda: true
-            libtorch-url: >-
-              https://github.com/second-state/libtorch-releases/releases/download/v2.7.1/libtorch-cxx11-abi-aarch64-cuda12.6-2.7.1.tar.gz
 
           # ── macOS Apple Silicon — MLX backend ────────────────────────────
           - os: macos-latest
@@ -108,32 +62,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        if: matrix.backend == 'tch'
-
-      - uses: actions/checkout@v4
-        if: matrix.backend == 'mlx'
         with:
-          submodules: recursive
+          ref: ${{ github.event.inputs.tag }}
+          submodules: ${{ matrix.backend == 'mlx' && 'recursive' || 'false' }}
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-
-      # ── CUDA toolkit (for linking CUDA-enabled libtorch) ─────────────────
-      - name: Install CUDA toolkit (x86_64)
-        if: matrix.needs-cuda && runner.arch == 'X64'
-        run: |
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y cuda-toolkit-12-6
-
-      - name: Install CUDA toolkit and BLAS (aarch64)
-        if: matrix.needs-cuda && runner.arch == 'ARM64'
-        run: |
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y cuda-toolkit-12-6 libopenblas-dev
 
       # ── libtorch (Linux) ──────────────────────────────────────────────────
       - name: Download and extract libtorch
@@ -150,10 +84,6 @@ jobs:
         if: matrix.backend == 'tch' && runner.os == 'Linux'
         run: |
           FLAGS="-C link-arg=-Wl,-rpath-link,${{ github.workspace }}/libtorch/lib -C link-arg=-Wl,-rpath,\$ORIGIN/libtorch/lib"
-          if [ "${{ matrix.needs-cuda }}" = "true" ]; then
-            FLAGS="$FLAGS -C link-arg=-Wl,-rpath-link,/usr/local/cuda/lib64"
-            echo "LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          fi
           echo "RUSTFLAGS=$FLAGS" >> "$GITHUB_ENV"
 
       # ── Build ─────────────────────────────────────────────────────────────
@@ -170,11 +100,11 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
 
-      # ── Download shared vocab ─────────────────────────────────────────────
-      - name: Download vocab.json
-        uses: actions/download-artifact@v4
-        with:
-          name: vocab
+      # ── Smoke test ────────────────────────────────────────────────────────
+      - name: Smoke test
+        run: |
+          ./target/release/transcribe --version
+          ./target/release/transcribe-server --help > /dev/null
 
       # ── Package (Linux / tch) ─────────────────────────────────────────────
       - name: Package release (Linux)
@@ -186,7 +116,7 @@ jobs:
           # Binaries
           cp target/release/transcribe        "$DIR/transcribe"
           cp target/release/transcribe-server "$DIR/transcribe-server"
-          cp vocab.json                       "$DIR/vocab.json"
+          cp LICENSE README.md                "$DIR/"
 
           # Strip debug info from our binaries
           strip "$DIR/transcribe" "$DIR/transcribe-server"
@@ -208,7 +138,7 @@ jobs:
           # Binaries (statically linked — no dylibs to bundle)
           cp target/release/transcribe        "$DIR/transcribe"
           cp target/release/transcribe-server "$DIR/transcribe-server"
-          cp vocab.json                       "$DIR/vocab.json"
+          cp LICENSE README.md                "$DIR/"
 
           # Metal shader library — build.rs copies it to target/release/
           cp target/release/mlx.metallib "$DIR/mlx.metallib"
@@ -222,4 +152,4 @@ jobs:
       - name: Upload release asset
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.inputs.tag }}" "${{ matrix.asset-name }}.zip"
+        run: gh release upload "${{ github.event.inputs.tag }}" "${{ matrix.asset-name }}.zip" --clobber

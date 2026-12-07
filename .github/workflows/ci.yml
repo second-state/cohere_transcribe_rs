@@ -10,15 +10,19 @@ env:
 # ─────────────────────────────────────────────────────────────────────────────
 # Jobs:
 #
+#   lint           cargo fmt --check
+#
 #   linux-x86_64   Ubuntu latest, tch-backend, official libtorch from pytorch.org
-#                  Builds both `transcribe` CLI and `transcribe-server` API server.
-#                  Runs server smoke test (start + curl health + transcription endpoint).
+#                  Builds both `transcribe` CLI and `transcribe-server` API server,
+#                  runs the unit tests and smoke tests (no model weights).
 #
 #   linux-aarch64  Ubuntu 24.04 ARM, tch-backend, second-state aarch64 libtorch
 #                  Same as above; execution tests skipped if no SVE on runner.
 #
-#   macos-mlx      macOS 15 (Apple Silicon), mlx feature, mlx-c built from source
-#                  Builds both binaries; server smoke test via curl.
+#   macos-mlx      macOS (Apple Silicon), mlx feature, mlx-c built from the submodule
+#                  Same as above.
+#
+# Tests with real model weights are in integration-test.yml.
 # ─────────────────────────────────────────────────────────────────────────────
 
 jobs:
@@ -56,7 +60,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: linux-x86_64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: linux-x86_64-cargo-${{ hashFiles('Cargo.toml') }}
           restore-keys: linux-x86_64-cargo-
 
       # Cache the libtorch directory so subsequent CI runs skip the 500 MB download
@@ -83,6 +87,9 @@ jobs:
         # No RUSTFLAGS or LD_LIBRARY_PATH needed at runtime.
         run: LIBTORCH=/opt/libtorch cargo build --release
 
+      - name: Unit tests
+        run: LIBTORCH=/opt/libtorch cargo test --release --lib
+
       - name: Smoke test — CLI --help
         run: ./target/release/transcribe --help
 
@@ -100,15 +107,6 @@ jobs:
           output=$(./target/release/transcribe-server --model-dir /nonexistent 2>&1 || true)
           echo "$output"
           echo "$output" | grep -qiE "not exist|No such|nonexistent"
-
-      - name: Integration test — server health + transcription endpoint
-        # Start the server with a nonexistent model dir and verify the process
-        # exits cleanly with a startup error (no model weights in CI).
-        # A real integration test with weights runs only in the manual workflow.
-        run: |
-          # Verify the server binary responds to --help
-          ./target/release/transcribe-server --help | grep -q "transcriptions"
-          echo "Server binary OK"
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
@@ -145,7 +143,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: linux-aarch64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: linux-aarch64-cargo-${{ hashFiles('Cargo.toml') }}
           restore-keys: linux-aarch64-cargo-
 
       - name: Cache libtorch aarch64
@@ -170,6 +168,9 @@ jobs:
         # RPATH is baked into the binary by build.rs — no LD_LIBRARY_PATH needed.
         run: LIBTORCH=/opt/libtorch cargo build --release
 
+      - name: Build unit tests
+        run: LIBTORCH=/opt/libtorch cargo test --release --lib --no-run
+
       - name: Check SVE availability
         id: sve
         run: |
@@ -180,6 +181,10 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "SVE: NOT available — binary built but execution tests skipped"
           fi
+
+      - name: Unit tests (SVE required)
+        if: steps.sve.outputs.available == 'true'
+        run: LIBTORCH=/opt/libtorch cargo test --release --lib
 
       - name: Smoke test — CLI --help (SVE required)
         if: steps.sve.outputs.available == 'true'
@@ -237,7 +242,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: macos-arm64-mlx-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
+          key: macos-arm64-mlx-cargo-v2-${{ hashFiles('Cargo.toml') }}
           restore-keys: macos-arm64-mlx-cargo-v2-
 
       - name: cargo check — MLX backend
@@ -247,6 +252,11 @@ jobs:
 
       - name: cargo build --release — MLX backend
         run: cargo build --release --no-default-features --features mlx
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+      - name: Unit tests
+        run: cargo test --release --lib --no-default-features --features mlx
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
 

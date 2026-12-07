@@ -38,6 +38,7 @@ use cohere_transcribe_rs::model::{Model, TranscribeOptions};
 #[derive(Parser, Debug)]
 #[command(
     name = "transcribe-server",
+    version,
     about = "OpenAI-compatible transcription API server",
     long_about = "Serves the Cohere Transcribe model as an OpenAI-compatible REST API.\n\n\
                   Compatible endpoint: POST /v1/audio/transcriptions\n\n\

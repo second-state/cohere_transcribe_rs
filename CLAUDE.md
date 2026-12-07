@@ -125,11 +125,14 @@ chunks (5 s overlap) and the transcripts concatenated.
 | File | Purpose |
 |------|---------|
 | `examples/transcribe_file.rs` | Minimal library usage (`Model::load` + `Model::transcribe`); mirrored in the README. |
-| `tools/extract_vocab.py` | One-time: dumps 16,384-token vocab to `vocab.json`. Python not needed after. |
+| `tools/extract_vocab.py` | One-time, v1 model only: dumps 16,384-token vocab to `vocab.json`. Python not needed after. |
+| `tools/check_samples.py` | Runs the CLI on the 28 test clips shipped with a 2.0 model and compares transcripts and word times with its `tests/samples.json`. Standard library only. |
 | `Cargo.toml` | Features: `tch-backend` (default), `mlx`. `tch = { version = "0.20", optional = true }`. |
 | `.cargo/config.toml` | `LIBTORCH_BYPASS_VERSION_CHECK=1`. |
 | `build.rs` | Links Metal frameworks when `mlx` feature active; links libtorch rpath for `tch-backend`. |
-| `.github/workflows/ci.yml` | CI: Linux x86\_64 (tch), Linux aarch64 (tch), macOS M-series (mlx). |
+| `.github/workflows/ci.yml` | CI (manual): fmt, build, unit tests, smoke tests on Linux x86\_64 (tch), Linux aarch64 (tch), macOS M-series (mlx). No model weights. |
+| `.github/workflows/integration-test.yml` | Manual: downloads a 2.0 model, then CLI, `tools/check_samples.py` and server tests on the same three platforms. |
+| `.github/workflows/release.yml` | Manual: builds the three release zips from a tag and uploads them to that GitHub release. |
 | `.gitignore` | Excludes `models/`, `*.safetensors`, `libtorch/`, `/target`. |
 
 ---
@@ -343,11 +346,11 @@ and `transcribe-server` API server):
 Each job:
 1. `cargo check` — fast compile gate (no linking)
 2. `cargo build --release` — builds both binaries
-3. CLI smoke tests: `--help` and missing-model-dir clean error
-4. Server smoke tests: `--help` and missing-model-dir clean error
+3. `cargo test --release --lib` — unit tests
+4. CLI and server smoke tests: `--help` and missing-model-dir clean error
 
-Full end-to-end tests (actual audio → transcript) require the ~2.8 GB model weights and
-are run via the manual `integration-test.yml` workflow (see below).
+All workflows are manual-dispatch only. Tests with real weights are in
+`integration-test.yml` (#12).
 
 ### 11. API server architecture
 
@@ -376,34 +379,16 @@ are run via the manual `integration-test.yml` workflow (see below).
 
 ### 12. Model weights in CI
 
-Full end-to-end inference tests need the ~2.8 GB safetensors file. Two options:
+The Transcribe 2.0 models are public, so `integration-test.yml` downloads them with plain
+`curl` (no token, no Python packages) and keeps them in an Actions cache
+(`model-<name>-v1`). The nano model (0.9 GB, ~4 GB RAM) fits every runner; the 2B model
+needs ~13 GB and does not fit the ARM and macOS runners.
 
-**Option A — GitHub Actions cache with pre-uploaded weights (recommended for private repos):**
-Upload `model.safetensors` + `config.json` + `vocab.json` as a GitHub Actions cache entry
-manually once, then restore it in CI:
-```yaml
-- uses: actions/cache/restore@v4
-  with:
-    path: models/cohere-transcribe-03-2026
-    key: cohere-model-weights-03-2026
-    fail-on-cache-miss: true
-```
-The initial population is done via a one-time manual workflow dispatch that downloads from
-HuggingFace and saves to the cache.
-
-**Option B — HuggingFace Hub download in CI (for public repos):**
-```yaml
-- name: Download model weights
-  env:
-    HF_TOKEN: ${{ secrets.HF_TOKEN }}
-  run: |
-    pip install huggingface_hub
-    huggingface-cli download CohereLabs/cohere-transcribe-03-2026 \
-      --local-dir models/cohere-transcribe-03-2026 \
-      --token "$HF_TOKEN"
-    python tools/extract_vocab.py --model_dir models/cohere-transcribe-03-2026
-```
-Store `HF_TOKEN` as a GitHub Actions secret. This adds ~5–10 min download time per run.
+Each platform runs: unit tests, `sample2.wav` (exact transcript), word timestamps,
+`--language auto` + `clean`, `tools/check_samples.py` against the model's own
+`tests/samples.json`, and the server (json, text, verbose_json with words, 400 for words
+without verbose_json). `check_samples.py` fails below 90 % exact matches rather than on
+any difference: other BLAS libraries can flip a near-tie between two tokens.
 
 ### 13. MLX ConvSubsampling flatten order — NHWC vs NCHW
 
@@ -470,8 +455,13 @@ release zip so users need zero configuration:
   `-Wl,-rpath,$ORIGIN/libtorch/lib` so the binary finds libraries relative to itself.
 - **macOS (MLX):** `mlx.metallib` (Metal shader library) is copied next to the binary.
   The MLX backend is statically linked, so no dylibs are needed.
-- **vocab.json** is generated once in a separate job and included in every platform zip,
-  so users only need to copy it into their model directory.
+- The packages contain no model files. (Up to v0.1.1 they included a `vocab.json` for the
+  v1 model, generated in a separate job that needed an `HF_TOKEN` secret; 2.0 models need
+  nothing beyond their own repository files.)
+- There are no CUDA packages any more: the code never selects a CUDA device, so the old
+  CUDA zips only added 0.2–0.8 GB of unused libraries.
+- The workflow builds from the tag it is given (`ref: <tag>`), runs `--version` and
+  `--help` on the result, and uploads with `--clobber` so it can be re-run.
 
 ### 18. MLX eval() placement and GPU-side argmax
 
