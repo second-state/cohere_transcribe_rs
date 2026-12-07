@@ -33,7 +33,7 @@ unzip transcribe-macos-aarch64.zip && cd transcribe-macos-aarch64
 
 # 2. Model (public, no login needed)
 pip install huggingface_hub
-huggingface-cli download CohereLabs/cohere-transcribe-2.0-nano \
+hf download CohereLabs/cohere-transcribe-2.0-nano \
   --local-dir models/cohere-transcribe-2.0-nano
 
 # 3. Run the CLI
@@ -69,10 +69,10 @@ package that is `./transcribe`.
 
 ```bash
 pip install huggingface_hub
-huggingface-cli download CohereLabs/cohere-transcribe-2.0-nano \
+hf download CohereLabs/cohere-transcribe-2.0-nano \
   --local-dir models/cohere-transcribe-2.0-nano
 # and/or the larger model:
-huggingface-cli download CohereLabs/cohere-transcribe-2.0 \
+hf download CohereLabs/cohere-transcribe-2.0 \
   --local-dir models/cohere-transcribe-2.0
 ```
 
