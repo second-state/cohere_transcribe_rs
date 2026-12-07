@@ -102,6 +102,19 @@ pub struct V2Config {
     pub word_boundary_layer: Option<usize>,
     #[serde(default = "default_word_boundary_dilations")]
     pub word_boundary_dilations: Vec<usize>,
+    /// Released checkpoints nest the three settings above here; `load` copies them up.
+    #[serde(default)]
+    alignment_head_config: Option<AlignmentHeadConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlignmentHeadConfig {
+    #[serde(default)]
+    word_timestamp_layer: Option<usize>,
+    #[serde(default)]
+    word_boundary_layer: Option<usize>,
+    #[serde(default)]
+    word_boundary_dilations: Option<Vec<usize>>,
 }
 
 fn default_word_boundary_dilations() -> Vec<usize> {
@@ -144,7 +157,20 @@ impl V2Config {
         let path = model_dir.as_ref().join("config.json");
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Cannot read config.json at {:?}", path))?;
-        serde_json::from_str(&content).context("Failed to parse cohere_asr_v2 config.json")
+        Self::parse(&content)
+    }
+
+    fn parse(content: &str) -> Result<Self> {
+        let mut cfg: Self =
+            serde_json::from_str(content).context("Failed to parse cohere_asr_v2 config.json")?;
+        if let Some(head) = cfg.alignment_head_config.take() {
+            cfg.word_timestamp_layer = head.word_timestamp_layer.or(cfg.word_timestamp_layer);
+            cfg.word_boundary_layer = head.word_boundary_layer.or(cfg.word_boundary_layer);
+            if let Some(dilations) = head.word_boundary_dilations {
+                cfg.word_boundary_dilations = dilations;
+            }
+        }
+        Ok(cfg)
     }
 }
 
@@ -218,5 +244,42 @@ impl ProcessorConfig {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Cannot read processor_config.json at {:?}", path))?;
         serde_json::from_str(&content).context("Failed to parse processor_config.json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v2_config(alignment: &str) -> V2Config {
+        let json = format!(
+            r#"{{"eos_token_id": 3,
+                "encoder_config": {{"hidden_size": 1024, "num_hidden_layers": 24,
+                    "num_attention_heads": 8, "rms_norm_eps": 2.44e-10,
+                    "rope_parameters": {{"rope_theta": 10000.0}},
+                    "subsampling_conv_channels": 256, "feed_forward_residual_scale": 1.0}},
+                "decoder_config": {{"hidden_size": 1024, "num_hidden_layers": 8,
+                    "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 128,
+                    "rms_norm_eps": 2.44e-10, "rope_parameters": {{"rope_theta": 10000.0}}}},
+                {alignment}}}"#
+        );
+        V2Config::parse(&json).unwrap()
+    }
+
+    /// Preview checkpoints had the alignment settings at the top level; the released ones
+    /// nest them under `alignment_head_config`.
+    #[test]
+    fn alignment_settings_flat_and_nested() {
+        let flat = v2_config(r#""word_timestamp_layer": 8, "word_boundary_layer": 18"#);
+        let nested = v2_config(
+            r#""alignment_head_config": {"word_timestamp_layer": 8,
+                "word_boundary_layer": 18, "word_boundary_dilations": [1, 2, 4]}"#,
+        );
+        for cfg in [&flat, &nested] {
+            assert_eq!(cfg.word_timestamp_layer, Some(8));
+            assert_eq!(cfg.word_boundary_layer, Some(18));
+        }
+        assert_eq!(flat.word_boundary_dilations, [1, 2, 4, 8]);
+        assert_eq!(nested.word_boundary_dilations, [1, 2, 4]);
     }
 }

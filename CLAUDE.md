@@ -704,3 +704,18 @@ joining chunks also selects token-by-token timing, which gives the same result a
 
 The aligner (tokenizer + CTC vocabulary) is built on the first timestamp request, not at
 load.
+
+### 32. Released checkpoints (`cohere-transcribe-2.0`, `-2.0-nano`)
+
+`CohereLabs/cohere-transcribe-2.0` (2B) and `-2.0-nano` (0.5B) have the same
+`model.safetensors`, `tokenizer.json` and `processor_config.json` as the
+`coscribe-*-v1.1-rc08` previews, byte for byte. Only `config.json` differs: the alignment
+settings (`word_timestamp_layer`, `word_boundary_layer`, `word_boundary_dilations`) moved
+into a nested `alignment_head_config`. `V2Config::load` accepts both layouts; without
+that, word timestamps were silently reported as unsupported.
+
+Each repository ships `tests/samples.json`: 28 clips × `verbatim`/`clean` with the
+transformers float32 transcript and word times. Both models match on all 56 runs on
+libtorch, and on MLX except one comma in one Japanese clip with the 2B model. That is
+the float16 decoder projections (#27) flipping a near-tie — with float32 projections MLX
+matches too, at a cost of 13–21 % on a 25 s clip. Float16 was kept deliberately.

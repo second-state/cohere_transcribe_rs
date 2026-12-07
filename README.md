@@ -1,7 +1,10 @@
 # Cohere Transcribe in Rust
 
-Rust implementation of the Cohere **coscribe** speech-to-text models
-(`cohere_asr_v2`): `coscribe-0.5B-v1.1-rc08` and `coscribe-2B-v1.1-rc08`.
+Rust implementation of the Cohere Transcribe 2.0 speech-to-text models
+(`cohere_asr_v2`):
+[CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B)
+and
+[CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (0.5B).
 Includes a self-contained CLI and an OpenAI-compatible API server. No Python or
 PyTorch is needed to build or run.
 
@@ -26,16 +29,16 @@ one-time setup and for Linux.
 
 ```bash
 # 1. Model
-pip install huggingface_hub && huggingface-cli login
-huggingface-cli download cotv2-preview-11-2026/coscribe-0.5B-v1.1-rc08 \
-  --local-dir models/coscribe-0.5B-v1.1-rc08
+pip install huggingface_hub
+huggingface-cli download CohereLabs/cohere-transcribe-2.0-nano \
+  --local-dir models/cohere-transcribe-2.0-nano
 
 # 2. Build
 git submodule update --init --recursive
 cargo build --release --no-default-features --features mlx
 
 # 3. Run the CLI
-./target/release/transcribe --model-dir models/coscribe-0.5B-v1.1-rc08 tests/fixtures/sample2.wav
+./target/release/transcribe --model-dir models/cohere-transcribe-2.0-nano tests/fixtures/sample2.wav
 # The quick brown fox jumps over the lazy dog.
 ```
 
@@ -48,12 +51,11 @@ The rest of this README covers each step in detail, plus the
 
 ```bash
 pip install huggingface_hub
-huggingface-cli login
-huggingface-cli download cotv2-preview-11-2026/coscribe-0.5B-v1.1-rc08 \
-  --local-dir models/coscribe-0.5B-v1.1-rc08
+huggingface-cli download CohereLabs/cohere-transcribe-2.0-nano \
+  --local-dir models/cohere-transcribe-2.0-nano
 # and/or the larger model:
-huggingface-cli download cotv2-preview-11-2026/coscribe-2B-v1.1-rc08 \
-  --local-dir models/coscribe-2B-v1.1-rc08
+huggingface-cli download CohereLabs/cohere-transcribe-2.0 \
+  --local-dir models/cohere-transcribe-2.0
 ```
 
 The binaries read four files from the model directory: `config.json`,
@@ -62,8 +64,8 @@ vocabulary-extraction step.
 
 | Model | Download | RAM needed at runtime |
 |-------|----------|-----------------------|
-| `coscribe-0.5B-v1.1-rc08` | 0.9 GB | ~4 GB |
-| `coscribe-2B-v1.1-rc08` | 4.3 GB | ~13 GB |
+| [`cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (0.5B) | 0.9 GB | ~4 GB |
+| [`cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B) | 4.3 GB | ~13 GB |
 
 ---
 
@@ -145,7 +147,7 @@ Check for SVE with `grep -c sve /proc/cpuinfo` (0 means no SVE).
 The libtorch path is baked into the binaries' RPATH, so no `LD_LIBRARY_PATH` is needed
 at runtime.
 
-Of the three Linux variants, only "aarch64 without SVE" has been run with the coscribe
+Of the three Linux variants, only "aarch64 without SVE" has been run with the Transcribe 2.0
 models (in Docker, below). The other two use the same code with a different libtorch.
 
 ### Linux in Docker on a Mac
@@ -186,25 +188,25 @@ Examples use `./target/release/transcribe`; for the macOS libtorch build substit
 
 ```bash
 # Transcribe a file (English is the default language)
-./target/release/transcribe --model-dir models/coscribe-0.5B-v1.1-rc08 recording.wav
+./target/release/transcribe --model-dir models/cohere-transcribe-2.0-nano recording.wav
 
 # Another language
-./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 --language fr speech.mp3
+./target/release/transcribe -m models/cohere-transcribe-2.0-nano --language fr speech.mp3
 
 # Let the model detect the language
-./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 --language auto speech.mp3
+./target/release/transcribe -m models/cohere-transcribe-2.0-nano --language auto speech.mp3
 
 # Drop fillers and repetitions ("um", "uh", "I I think")
-./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 --transcript-mode clean call.wav
+./target/release/transcribe -m models/cohere-transcribe-2.0-nano --transcript-mode clean call.wav
 
 # Several files — each transcript is preceded by [filename] on stderr
-./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 a.wav b.flac c.mp3
+./target/release/transcribe -m models/cohere-transcribe-2.0-nano a.wav b.flac c.mp3
 
 # Time every word (see "Word timestamps" below)
-./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 --word-timestamps recording.wav
+./target/release/transcribe -m models/cohere-transcribe-2.0-nano --word-timestamps recording.wav
 
 # Show load progress and per-file timing
-./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 -v recording.wav
+./target/release/transcribe -m models/cohere-transcribe-2.0-nano -v recording.wav
 ```
 
 Transcripts go to stdout, logs to stderr.
@@ -236,7 +238,7 @@ Off by default. With `--word-timestamps` the transcript line is followed by one 
 per word: start time, end time (seconds), word.
 
 ```
-$ ./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 --word-timestamps mr_quilter.wav
+$ ./target/release/transcribe -m models/cohere-transcribe-2.0-nano --word-timestamps mr_quilter.wav
 Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.
    0.54    0.78  Mr.
    0.79    1.26  Quilter
@@ -262,7 +264,7 @@ the word boundary head refines each start and end to 10 ms. Details:
 startup and serialises requests through it.
 
 ```bash
-./target/release/transcribe-server --model-dir models/coscribe-0.5B-v1.1-rc08 --port 8080
+./target/release/transcribe-server --model-dir models/cohere-transcribe-2.0-nano --port 8080
 
 curl -X POST http://localhost:8080/v1/audio/transcriptions \
   -F "file=@recording.wav" \
@@ -342,7 +344,7 @@ use cohere_transcribe_rs::model::{Model, TranscribeOptions};
 
 fn main() -> Result<()> {
     // Loading is the slow part — do it once and reuse the model.
-    let model = Model::load("models/coscribe-0.5B-v1.1-rc08".as_ref())?;
+    let model = Model::load("models/cohere-transcribe-2.0-nano".as_ref())?;
 
     // Decode any supported format to 16 kHz mono f32 samples.
     let samples = audio::load_audio("recording.wav", model.mel_cfg.sample_rate)?;
@@ -351,7 +353,7 @@ fn main() -> Result<()> {
         &samples,
         &TranscribeOptions {
             language: "en",        // or "auto"
-            punctuation: true,     // ignored by coscribe models
+            punctuation: true,     // ignored by Transcribe 2.0 models
             transcript_mode: None, // None = "verbatim"; Some("clean") drops fillers
             max_tokens: 448,       // per audio chunk
             word_timestamps: false, // true + transcribe_detailed() times every word
@@ -380,10 +382,10 @@ The same program is in `examples/transcribe_file.rs`:
 
 ```bash
 cargo run --release --no-default-features --features mlx \
-  --example transcribe_file -- models/coscribe-0.5B-v1.1-rc08 tests/fixtures/sample2.wav
+  --example transcribe_file -- models/cohere-transcribe-2.0-nano tests/fixtures/sample2.wav
 ```
 
-To use it from your own crate, depend on a checkout of this repository (the coscribe
+To use it from your own crate, depend on a checkout of this repository (Transcribe 2.0
 support is newer than the version published on crates.io) and pick one backend:
 
 ```toml
@@ -432,7 +434,7 @@ LIBTORCH=/opt/libtorch cargo test --release --lib
 **End to end** with the bundled fixtures:
 
 ```bash
-./target/release/transcribe -m models/coscribe-0.5B-v1.1-rc08 \
+./target/release/transcribe -m models/cohere-transcribe-2.0-nano \
   tests/fixtures/sample1.wav tests/fixtures/sample2.wav
 ```
 
@@ -453,6 +455,22 @@ French, Japanese, `auto`, `clean`, 4 s to 312 s — for both models:
 | Word timestamps | 2,546 words compared; same words, same times, except one word start that differs by 10 ms (0.5B) |
 | `--language auto` on Chinese | Rust times each token; the reference returns the whole text as one word (a known limitation there) |
 
+**Against the official test samples.** Each model repository ships 28 FLEURS clips
+(14 languages) with the transcripts and word times `transformers` gives in float32
+(`tests/samples.json`). Every clip was run in `verbatim` and `clean` mode with
+`--word-timestamps`:
+
+| Model | Backend | Transcripts identical | Word timings identical |
+|---|---|---|---|
+| nano | macOS MLX | 56 / 56 | 56 / 56 (1,906 words) |
+| nano | macOS libtorch | 56 / 56 | 56 / 56 (1,906 words) |
+| 2B | macOS MLX | 55 / 56 | 56 / 56 (1,883 words) |
+| 2B | macOS libtorch | 56 / 56 | 56 / 56 (1,883 words) |
+
+The one difference is a comma in a Japanese clip (`ja_jp-1744__row_000641`, verbatim).
+The MLX backend keeps the decoder weights in float16 for speed, which can flip a
+near-tie between two tokens; with float32 weights MLX also matches 56 / 56.
+
 The reference's own fixture for the LibriSpeech "Mr. Quilter" clip
 (`Mr.` 0.54–0.78, `Quilter` 0.79–1.26, … `gospel.` 4.84–5.43 for 0.5B) is reproduced
 exactly.
@@ -460,7 +478,7 @@ exactly.
 **Server:**
 
 ```bash
-./target/release/transcribe-server -m models/coscribe-0.5B-v1.1-rc08 --port 8080 &
+./target/release/transcribe-server -m models/cohere-transcribe-2.0-nano --port 8080 &
 curl -s http://localhost:8080/health
 curl -s -X POST http://localhost:8080/v1/audio/transcriptions \
   -F "file=@tests/fixtures/sample2.wav" -F "model=coscribe"
