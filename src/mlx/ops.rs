@@ -32,6 +32,41 @@ pub fn linear(x: &Array, w: &Array, b: &Array) -> Array {
     add(&y, b)
 }
 
+/// Bias-free linear layer: x @ w.T.
+pub fn linear_no_bias(x: &Array, w: &Array) -> Array {
+    matmul(x, &transpose(w, &[1, 0]))
+}
+
+// ---------------------------------------------------------------------------
+// Dtype conversion
+// ---------------------------------------------------------------------------
+
+pub fn to_f16(a: &Array) -> Array {
+    let mut res = Array::empty();
+    unsafe {
+        ffi::mlx_astype(
+            &mut res.ptr,
+            a.ptr,
+            mlx_dtype::MLX_FLOAT16,
+            default_stream(),
+        )
+    };
+    res
+}
+
+pub fn to_f32(a: &Array) -> Array {
+    let mut res = Array::empty();
+    unsafe {
+        ffi::mlx_astype(
+            &mut res.ptr,
+            a.ptr,
+            mlx_dtype::MLX_FLOAT32,
+            default_stream(),
+        )
+    };
+    res
+}
+
 // ---------------------------------------------------------------------------
 // Shape manipulation
 // ---------------------------------------------------------------------------
@@ -192,6 +227,20 @@ pub fn silu(a: &Array) -> Array {
     mul(a, &sig)
 }
 
+/// GELU activation (exact, erf-based): x * 0.5 * (1 + erf(x / √2)).
+pub fn gelu(a: &Array) -> Array {
+    let mut erf = Array::empty();
+    unsafe {
+        ffi::mlx_erf(
+            &mut erf.ptr,
+            scale(a, std::f32::consts::FRAC_1_SQRT_2).ptr,
+            default_stream(),
+        )
+    };
+    let one = unsafe { Array::from_ptr(ffi::mlx_array_new_float(1.0)) };
+    mul(&scale(a, 0.5), &add(&erf, &one))
+}
+
 /// Sigmoid activation via mlx_sigmoid.
 pub fn sigmoid(a: &Array) -> Array {
     let mut res = Array::empty();
@@ -275,6 +324,13 @@ pub fn layer_norm(x: &Array, weight: &Array, bias: &Array, eps: f32) -> Array {
     res
 }
 
+/// Fused RMS norm over the last dimension: x / sqrt(mean(x²) + eps) * weight.
+pub fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Array {
+    let mut res = Array::empty();
+    unsafe { ffi::mlx_fast_rms_norm(&mut res.ptr, x.ptr, weight.ptr, eps, default_stream()) };
+    res
+}
+
 /// Scaled dot-product attention using MLX's fused fast kernel.
 /// q/k/v: (B, H, T, d_k).  mask: optional additive mask.
 pub fn scaled_dot_product_attention(
@@ -285,7 +341,7 @@ pub fn scaled_dot_product_attention(
     mask: Option<&Array>,
 ) -> Array {
     let mask_mode = if mask.is_some() {
-        CString::new("additive").unwrap()
+        CString::new("array").unwrap()
     } else {
         CString::new("").unwrap()
     };
@@ -420,6 +476,18 @@ pub fn conv2d(
 /// weight: (C_out, kW, C_in/groups) — transposed from PyTorch OIW
 /// Returns (N, L', C_out)
 pub fn conv1d(input: &Array, weight: &Array, stride: i32, padding: i32, groups: i32) -> Array {
+    conv1d_dilated(input, weight, stride, padding, 1, groups)
+}
+
+/// 1-D convolution with dilation (same layouts as `conv1d`).
+pub fn conv1d_dilated(
+    input: &Array,
+    weight: &Array,
+    stride: i32,
+    padding: i32,
+    dilation: i32,
+    groups: i32,
+) -> Array {
     let mut res = Array::empty();
     unsafe {
         ffi::mlx_conv1d(
@@ -428,7 +496,7 @@ pub fn conv1d(input: &Array, weight: &Array, stride: i32, padding: i32, groups: 
             weight.ptr,
             stride,
             padding,
-            1, // dilation
+            dilation,
             groups,
             default_stream(),
         )

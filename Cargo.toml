@@ -25,6 +25,7 @@ tch = { version = "0.20", optional = true }
 
 # Model weight loading (shared by both backends)
 safetensors = "0.5.3"
+memmap2 = "0.9"
 
 # Audio decoding (pure Rust: WAV, FLAC, MP3, AAC, OGG, ...)
 symphonia = { version = "0.5", features = ["mp3", "aac", "flac", "ogg", "wav"] }
@@ -39,6 +40,13 @@ num-complex = "0.4"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Word timestamps: BPE encoding of the transcript and Unicode normalisation
+# for the timestamp head's vocabulary (pure Rust — no onig / C dependencies)
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+unicode-normalization = "0.1"
+unicode-general-category = "1"
+caseless = "0.2"
 
 # Error handling
 anyhow = "1"

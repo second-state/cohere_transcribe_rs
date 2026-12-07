@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Multipart, State},
+    extract::{DefaultBodyLimit, Multipart, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -28,15 +28,8 @@ use tokio::sync::Mutex;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use cohere_transcribe_rs::{audio, config, tokenizer};
-
-#[cfg(feature = "tch-backend")]
-use cohere_transcribe_rs::{decoder, encoder, inference, weights};
-#[cfg(feature = "tch-backend")]
-use tch::{Kind, Tensor};
-
-#[cfg(feature = "mlx")]
-use cohere_transcribe_rs::mlx;
+use cohere_transcribe_rs::audio;
+use cohere_transcribe_rs::model::{Model, TranscribeOptions};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CLI
@@ -71,6 +64,10 @@ struct Args {
     #[arg(long, default_value = "448")]
     max_tokens: usize,
 
+    /// Largest accepted upload, in MB
+    #[arg(long, default_value = "256")]
+    max_upload_mb: usize,
+
     /// Log verbosity (-v for info, -vv for debug)
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -83,21 +80,9 @@ struct Args {
 /// All model components needed to run inference.
 /// Wrapped in Arc<Mutex<_>> so concurrent requests serialize through one model.
 struct ModelState {
-    cfg: config::ModelConfig,
-    tokenizer: tokenizer::Tokenizer,
-    mel_cfg: audio::MelConfig,
+    model: Model,
     default_language: String,
     max_tokens: usize,
-
-    #[cfg(feature = "tch-backend")]
-    encoder: encoder::ConformerEncoder,
-    #[cfg(feature = "tch-backend")]
-    decoder: decoder::TransformerDecoder,
-
-    #[cfg(feature = "mlx")]
-    encoder: mlx::encoder::ConformerEncoder,
-    #[cfg(feature = "mlx")]
-    decoder: mlx::decoder::TransformerDecoder,
 }
 
 type SharedState = Arc<Mutex<ModelState>>;
@@ -118,6 +103,16 @@ struct VerboseTranscriptionResponse {
     duration: f64,
     text: String,
     segments: Vec<Segment>,
+    /// Present when the request asked for `timestamp_granularities[]=word`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<Vec<WordTimestamp>>,
+}
+
+#[derive(Serialize)]
+struct WordTimestamp {
+    word: String,
+    start: f64,
+    end: f64,
 }
 
 #[derive(Serialize)]
@@ -139,22 +134,33 @@ struct HealthResponse {
     status: &'static str,
 }
 
-/// Wraps anyhow errors as HTTP 500 responses.
-struct AppError(anyhow::Error);
+/// An error response: HTTP 500 for failures, 400 for invalid requests.
+struct AppError {
+    status: StatusCode,
+    error: anyhow::Error,
+}
+
+impl AppError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: anyhow::anyhow!(message.into()),
+        }
+    }
+}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Error: {:#}", self.0),
-        )
-            .into_response()
+        (self.status, format!("Error: {:#}", self.error)).into_response()
     }
 }
 
 impl<E: Into<anyhow::Error>> From<E> for AppError {
     fn from(e: E) -> Self {
-        Self(e.into())
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: e.into(),
+        }
     }
 }
 
@@ -173,6 +179,9 @@ async fn health() -> Json<HealthResponse> {
 ///   model           — model name (required by spec; any string accepted)
 ///   language        — ISO-639-1 code, e.g. "en" (optional)
 ///   response_format — "json" | "text" | "verbose_json" | "srt" | "vtt" (optional, default "json")
+///   timestamp_granularities[] — "word" adds a `words` array with the start
+///                     and end of every word; needs response_format
+///                     "verbose_json" (optional; "segment" is accepted)
 ///   temperature     — float (optional, ignored — always greedy)
 ///   prompt          — string (optional, ignored)
 async fn transcribe_audio(
@@ -183,6 +192,7 @@ async fn transcribe_audio(
     let mut filename: Option<String> = None;
     let mut language: Option<String> = None;
     let mut response_format = "json".to_string();
+    let mut word_timestamps = false;
     let punctuation = true;
 
     // Parse multipart fields
@@ -198,6 +208,22 @@ async fn transcribe_audio(
             Some("response_format") => {
                 response_format = field.text().await?;
             }
+            // OpenAI clients repeat the field once per granularity.
+            Some("timestamp_granularities[]") | Some("timestamp_granularities") => {
+                let value = field.text().await?;
+                for granularity in value.split(',').map(str::trim) {
+                    match granularity {
+                        "word" => word_timestamps = true,
+                        "segment" | "" => {}
+                        other => {
+                            return Err(AppError::bad_request(format!(
+                                "Unsupported timestamp granularity '{other}'. \
+                                 Supported: 'word', 'segment'."
+                            )))
+                        }
+                    }
+                }
+            }
             Some("temperature") | Some("prompt") | Some("model") => {
                 // Consume and ignore
                 let _ = field.bytes().await?;
@@ -208,11 +234,13 @@ async fn transcribe_audio(
         }
     }
 
-    let audio_data = audio_bytes.ok_or_else(|| {
-        AppError(anyhow::anyhow!(
-            "Missing required field 'file' in multipart form"
-        ))
-    })?;
+    let audio_data = audio_bytes
+        .ok_or_else(|| AppError::bad_request("Missing required field 'file' in multipart form"))?;
+    if word_timestamps && response_format != "verbose_json" {
+        return Err(AppError::bad_request(
+            "timestamp_granularities[]=word requires response_format=verbose_json",
+        ));
+    }
 
     // Write audio bytes to a temporary file so the audio loader can read it
     let ext = filename
@@ -233,43 +261,47 @@ async fn transcribe_audio(
         .to_string();
 
     // Validate language
-    if !state.cfg.supported_languages.contains(&lang) {
-        return Err(AppError(anyhow::anyhow!(
-            "Unsupported language '{}'. Supported: {:?}",
-            lang,
-            state.cfg.supported_languages
-        )));
+    state
+        .model
+        .validate_language(&lang)
+        .map_err(|e| AppError::bad_request(format!("{e:#}")))?;
+    if word_timestamps && !state.model.supports_word_timestamps() {
+        return Err(AppError::bad_request(
+            "This model has no word timestamp head; timestamp_granularities[]=word \
+             is not available.",
+        ));
     }
 
-    let samples = audio::load_audio(&tmp_path, state.mel_cfg.sample_rate)
-        .with_context(|| "Failed to decode audio")?;
+    let sample_rate = state.model.mel_cfg.sample_rate;
+    let samples =
+        audio::load_audio(&tmp_path, sample_rate).with_context(|| "Failed to decode audio")?;
 
-    let duration_s = samples.len() as f64 / state.mel_cfg.sample_rate as f64;
-    let max_samples = (state.cfg.max_audio_clip_s * state.mel_cfg.sample_rate as f64) as usize;
-    let overlap_samples =
-        (state.cfg.overlap_chunk_second * state.mel_cfg.sample_rate as f64) as usize;
+    let duration_s = samples.len() as f64 / sample_rate as f64;
 
-    let text = if samples.len() <= max_samples {
-        transcribe_chunk(&samples, &state, &lang, punctuation)?
-    } else {
-        let mut parts = Vec::new();
-        let step = max_samples - overlap_samples;
-        let mut pos = 0;
-        while pos < samples.len() {
-            let end = (pos + max_samples).min(samples.len());
-            parts.push(transcribe_chunk(
-                &samples[pos..end],
-                &state,
-                &lang,
-                punctuation,
-            )?);
-            if end >= samples.len() {
-                break;
-            }
-            pos += step;
-        }
-        parts.join(" ")
-    };
+    let result = state.model.transcribe_detailed(
+        &samples,
+        &TranscribeOptions {
+            language: &lang,
+            punctuation,
+            transcript_mode: None,
+            max_tokens: state.max_tokens,
+            word_timestamps,
+        },
+    )?;
+    if let Some(error) = &result.alignment_error {
+        tracing::warn!("Word timestamps are incomplete: {}", error);
+    }
+    let text = result.text;
+    let words = result.words.map(|words| {
+        words
+            .into_iter()
+            .map(|w| WordTimestamp {
+                word: w.text,
+                start: w.start,
+                end: w.end,
+            })
+            .collect()
+    });
 
     drop(state); // release model lock before building response
 
@@ -295,6 +327,7 @@ async fn transcribe_audio(
                 duration: duration_s,
                 text,
                 segments: vec![segment],
+                words,
             })
             .into_response()
         }
@@ -340,55 +373,6 @@ async fn transcribe_audio(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Backend-specific inference
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn transcribe_chunk(
-    samples: &[f32],
-    state: &ModelState,
-    language: &str,
-    punctuation: bool,
-) -> Result<String> {
-    let dithered = add_dither(samples, state.mel_cfg.dither as f32, samples.len() as u64);
-    let mel = audio::compute_mel_features(&dithered, &state.mel_cfg);
-    let (flat, shape) = audio::mel_to_tensor_data(&mel);
-
-    #[cfg(feature = "tch-backend")]
-    {
-        let mel_tensor = Tensor::from_slice(&flat)
-            .reshape(&shape)
-            .to_kind(Kind::Float);
-        return inference::transcribe(
-            &mel_tensor,
-            &state.encoder,
-            &state.decoder,
-            &state.tokenizer,
-            language,
-            punctuation,
-            state.max_tokens,
-        );
-    }
-
-    #[cfg(feature = "mlx")]
-    {
-        let shape_i32: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
-        let mel_array = mlx::array::Array::from_data_f32(&flat, &shape_i32);
-        return mlx::inference::transcribe(
-            &mel_array,
-            &state.encoder,
-            &state.decoder,
-            &state.tokenizer,
-            language,
-            punctuation,
-            state.max_tokens,
-        );
-    }
-
-    #[cfg(not(any(feature = "tch-backend", feature = "mlx")))]
-    anyhow::bail!("No backend compiled — build with --features tch-backend or mlx")
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Time formatting helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -409,115 +393,22 @@ fn format_vtt_time(seconds: f64) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Dithering (shared with CLI — small noise for numerical stability)
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn add_dither(samples: &[f32], dither: f32, seed: u64) -> Vec<f32> {
-    if dither == 0.0 {
-        return samples.to_vec();
-    }
-    let mut rng = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    let mut out = samples.to_vec();
-    for s in out.iter_mut() {
-        rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let u = (rng >> 33) as f32 / (u32::MAX as f32);
-        rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let v = (rng >> 33) as f32 / (u32::MAX as f32);
-        let noise = (-2.0 * u.max(1e-38).ln()).sqrt() * (2.0 * std::f32::consts::PI * v).cos();
-        *s += dither * noise;
-    }
-    out
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Model loading
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn load_model(args: &Args) -> Result<ModelState> {
-    let model_dir = &args.model_dir;
+    let model = Model::load(&args.model_dir)?;
 
-    anyhow::ensure!(
-        model_dir.exists(),
-        "Model directory not found: {:?}",
-        model_dir
-    );
-    for f in &["config.json", "model.safetensors", "vocab.json"] {
-        anyhow::ensure!(
-            model_dir.join(f).exists(),
-            "Missing '{}' in {:?}",
-            f,
-            model_dir
-        );
-    }
+    model
+        .validate_language(&args.language)
+        .context("Invalid default language")?;
 
-    tracing::info!("Loading model config…");
-    let cfg = config::ModelConfig::load(model_dir)?;
-
-    tracing::info!("Loading tokenizer…");
-    let tokenizer = tokenizer::Tokenizer::load(model_dir)?;
-
-    let mel_cfg = audio::MelConfig::from_model_config(&cfg);
-
-    anyhow::ensure!(
-        cfg.supported_languages.contains(&args.language),
-        "Default language '{}' is not supported. Supported: {:?}",
-        args.language,
-        cfg.supported_languages
-    );
-
-    #[cfg(feature = "tch-backend")]
-    {
-        tracing::info!("Loading weights (tch-backend)…");
-        let w = weights::Weights::load(model_dir.join("model.safetensors"))?;
-        tracing::info!("Building encoder…");
-        let enc = encoder::ConformerEncoder::load(&w, &cfg)
-            .context("Failed to build ConformerEncoder")?;
-        tracing::info!("Building decoder…");
-        let dec = decoder::TransformerDecoder::load(&w, &cfg)
-            .context("Failed to build TransformerDecoder")?;
-        tracing::info!("Model ready.");
-        return Ok(ModelState {
-            cfg,
-            tokenizer,
-            mel_cfg,
-            default_language: args.language.clone(),
-            max_tokens: args.max_tokens,
-            encoder: enc,
-            decoder: dec,
-        });
-    }
-
-    #[cfg(feature = "mlx")]
-    {
-        mlx::stream::init_mlx(true);
-        tracing::info!("Loading weights (mlx)…");
-        let w = mlx::weights::MlxWeights::load(model_dir.join("model.safetensors"))?;
-        tracing::info!("Building encoder…");
-        let enc = mlx::encoder::ConformerEncoder::load(&w, &cfg)
-            .context("Failed to build ConformerEncoder")?;
-        tracing::info!("Building decoder…");
-        let dec = mlx::decoder::TransformerDecoder::load(&w, &cfg)
-            .context("Failed to build TransformerDecoder")?;
-        tracing::info!("Model ready.");
-        return Ok(ModelState {
-            cfg,
-            tokenizer,
-            mel_cfg,
-            default_language: args.language.clone(),
-            max_tokens: args.max_tokens,
-            encoder: enc,
-            decoder: dec,
-        });
-    }
-
-    #[cfg(not(any(feature = "tch-backend", feature = "mlx")))]
-    anyhow::bail!("No backend compiled — build with --features tch-backend or mlx")
+    tracing::info!("Model ready.");
+    Ok(ModelState {
+        model,
+        default_language: args.language.clone(),
+        max_tokens: args.max_tokens,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -549,6 +440,8 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/v1/audio/transcriptions", post(transcribe_audio))
         .route("/health", get(health))
+        // Axum's default request body limit is 2 MB — about a minute of WAV.
+        .layer(DefaultBodyLimit::max(args.max_upload_mb * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
