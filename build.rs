@@ -110,14 +110,14 @@ fn build_mlx() {
     // compile-time METAL_PATH constant (which points into the cmake build
     // tree and won't exist after deployment).
     //
-    // OUT_DIR is e.g. target/release/build/<pkg>-<hash>/out — go up 3
-    // levels to reach the profile directory (target/release/) where Cargo
-    // places the final binaries.
+    // OUT_DIR is target/<profile>/build/<pkg>-<hash>/out, or with newer Cargo
+    // versions target/<profile>/build/<pkg>/<hash>/out. Either way the profile
+    // directory, where Cargo places the final binaries, is the parent of `build`.
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let target_dir = std::path::Path::new(&out_dir)
-        .parent() // build/<pkg>-<hash>/
-        .and_then(|p| p.parent()) // build/
-        .and_then(|p| p.parent()) // target/<profile>/
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
         .expect("cannot derive target dir from OUT_DIR");
 
     // Search the cmake build tree for mlx.metallib
