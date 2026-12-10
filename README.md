@@ -403,18 +403,17 @@ cargo run --release --no-default-features --features mlx \
   --example transcribe_file -- models/cohere-transcribe-2.0-nano tests/fixtures/sample2.wav
 ```
 
-To use it from your own crate, depend on a checkout of this repository (Transcribe 2.0
-support is newer than the version published on crates.io) and pick one backend:
+To use it from your own crate, add it from crates.io and pick one backend:
 
 ```toml
 [dependencies]
 anyhow = "1"
 
 # MLX (macOS Apple Silicon)
-cohere-transcribe-rs = { path = "../cohere_transcribe_rs", default-features = false, features = ["mlx"] }
+cohere-transcribe-rs = { version = "2", default-features = false, features = ["mlx"] }
 
 # …or libtorch (the default feature)
-# cohere-transcribe-rs = { path = "../cohere_transcribe_rs" }
+# cohere-transcribe-rs = "2"
 ```
 
 Build your crate with the same prerequisites as this one. Two differences for the

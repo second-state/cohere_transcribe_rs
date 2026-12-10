@@ -41,10 +41,13 @@ fn build_tch() {
 ///
 /// No Homebrew, no dylibbundler, no DYLD_LIBRARY_PATH — fully self-contained.
 fn build_mlx() {
-    let mlx_c_dir = std::path::PathBuf::from("mlx-c");
+    // The crates.io package contains the mlx-c sources; a git checkout has
+    // them as a submodule.
+    let mlx_c_dir =
+        std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("mlx-c");
     if !mlx_c_dir.join("CMakeLists.txt").exists() {
         panic!(
-            "mlx-c submodule not found. Please run:\n\
+            "mlx-c sources not found. In a git checkout, run:\n\
              \n\
              git submodule update --init --recursive\n\
              \n\

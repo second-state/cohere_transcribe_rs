@@ -709,3 +709,13 @@ transformers float32 transcript and word times. Both models match on all 56 runs
 libtorch, and on MLX except one comma in one Japanese clip with the 2B model. That is
 the float16 decoder projections (#27) flipping a near-tie — with float32 projections MLX
 matches too, at a cost of 13–21 % on a 25 s clip. Float16 was kept deliberately.
+
+### 33. The crates.io package
+
+`cargo package` follows git submodules, so the published crate contains the `mlx-c`
+sources unless they are excluded — and 0.1.1 excluded them, which made its `mlx` feature
+unbuildable. They are included from 2.0.1 (the package is still under 300 KB; MLX itself
+is fetched by CMake at build time, and a first MLX build takes 10–20 minutes).
+docs.rs has no libtorch: `[package.metadata.docs.rs]` enables `tch/doc-only`, which skips
+linking. Check a packaging change by unpacking `target/package/*.crate` and building a
+small dependent crate against it, not only with `cargo package`.
